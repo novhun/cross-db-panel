@@ -90,10 +90,11 @@ export const Spinner = ({ label }: { label: string }) => (
   </span>
 );
 
-export function EmptyState({ title, children }: { title: string; children?: ReactNode }) {
+export function EmptyState({ title, graphic, children }: { title: string; graphic?: ReactNode; children?: ReactNode }) {
   return (
-    <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center">
-      <p className="text-soft">{title}</p>
+    <div className="flex h-full flex-col items-center justify-center gap-4 p-8 text-center">
+      {graphic}
+      <p className="max-w-sm text-soft">{title}</p>
       {children}
     </div>
   );

@@ -241,8 +241,16 @@ export function Sidebar() {
   const [filter, setFilter] = useState('');
   return (
     <nav aria-label="Connections" className="flex h-full flex-col bg-panel">
-      <div className="flex h-9 shrink-0 items-center gap-1 border-b border-line px-2">
-        <div className="relative flex-1">
+      <div className="flex h-9 shrink-0 items-center gap-2 border-b border-line px-2.5">
+        <img src="/icon.svg" alt="" className="size-5 shrink-0 rounded-[4px]" />
+        <span className="truncate text-[13.5px] font-semibold tracking-tight text-ink">
+          Cross<span className="text-accent">Data</span>
+        </span>
+        <span className="flex-1" />
+        <IconButton icon={Plus} label="New connection" onClick={() => set({ editing: 'new' })} />
+      </div>
+      <div className="shrink-0 border-b border-line p-2">
+        <div className="relative">
           <Search size={13} className="pointer-events-none absolute top-[7px] left-2 text-faint" />
           <Input
             type="search"
@@ -253,7 +261,6 @@ export function Sidebar() {
             className="w-full pl-7"
           />
         </div>
-        <IconButton icon={Plus} label="New connection" onClick={() => set({ editing: 'new' })} />
       </div>
       <div className="flex-1 overflow-y-auto py-1">
         {connections?.map((connection) => (

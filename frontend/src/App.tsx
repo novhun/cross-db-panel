@@ -116,7 +116,10 @@ function StatusBar() {
           {connection.readOnly && <span className="text-warn">Read-only</span>}
         </>
       ) : (
-        <span className="text-faint">cross-db</span>
+        <span className="flex items-center gap-1.5 text-faint">
+          <img src="/icon.svg" alt="" className="size-3.5 rounded-[3px]" />
+          CrossData
+        </span>
       )}
       <span className="flex-1" />
       <IconButton icon={theme === 'dark' ? Sun : Moon} label={theme === 'dark' ? 'Use light theme' : 'Use dark theme'} onClick={() => set({ theme: theme === 'dark' ? 'light' : 'dark' })} />
@@ -156,7 +159,16 @@ export function App() {
           <TabBar />
           <TabPanels />
           {!hasTabs && connections && (
-            <EmptyState title={connections.length > 0 ? 'Open a table from the sidebar, or start a query on a connection.' : 'Add a PostgreSQL, MySQL, SQLite, MongoDB or Redis connection to begin.'}>
+            <EmptyState
+              graphic={
+                <img
+                  src="/logo.jpg"
+                  alt="CrossData — Universal Database Manager"
+                  className="size-44 rounded-2xl border border-line object-cover shadow-lg"
+                />
+              }
+              title={connections.length > 0 ? 'Open a table from the sidebar, or start a query on a connection.' : 'Add a PostgreSQL, MySQL, SQLite, MongoDB or Redis connection to begin.'}
+            >
               {connections.length === 0 && <Button variant="primary" icon={Plus} onClick={() => set({ editing: 'new' })}>New connection</Button>}
             </EmptyState>
           )}

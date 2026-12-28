@@ -1,6 +1,13 @@
-# cross-db
+<p align="center">
+  <img src="logo.jpeg" alt="CrossData — Universal Database Manager" width="220" />
+</p>
 
-A database manager that runs in your browser and works with PostgreSQL, MySQL and MariaDB, SQLite, MongoDB and Redis.
+<h1 align="center">CrossData</h1>
+
+<p align="center">
+  <strong>Universal Database Manager</strong><br />
+  A database manager that runs in your browser and works with PostgreSQL, MySQL and MariaDB, SQLite, MongoDB and Redis.
+</p>
 
 ## Start
 

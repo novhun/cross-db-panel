@@ -135,7 +135,7 @@ export function ConnectionDialog({ connection }: { connection: Connection | null
           </Field>
 
           {isFile && (
-            <Field label="Database file" hint="Full path on the computer that runs the cross-db server.">
+            <Field label="Database file" hint="Full path on the computer that runs the CrossData server.">
               <Input {...text('filePath')} required placeholder="/Users/me/data/app.sqlite" className="font-mono" />
             </Field>
           )}

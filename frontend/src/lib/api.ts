@@ -31,7 +31,7 @@ async function request<T>(method: string, path: string, body?: unknown, signal?:
     });
   } catch (error) {
     if ((error as Error).name === 'AbortError') throw error;
-    throw new ApiError('OFFLINE', 'Cannot reach the cross-db server. Check that it is running.');
+    throw new ApiError('OFFLINE', 'Cannot reach the CrossData server. Check that it is running.');
   }
   if (response.status === 204) return undefined as T;
   const data = (await response.json().catch(() => null)) as { error?: { code: string; message: string } } | null;
@@ -39,7 +39,7 @@ async function request<T>(method: string, path: string, body?: unknown, signal?:
     // The dev proxy answers with an empty 500 or 502 when the API is down.
     throw new ApiError(
       data?.error?.code ?? 'OFFLINE',
-      data?.error?.message ?? 'Cannot reach the cross-db server. Check that it is running.',
+      data?.error?.message ?? 'Cannot reach the CrossData server. Check that it is running.',
     );
   }
   return data as T;
