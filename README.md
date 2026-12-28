@@ -1,0 +1,76 @@
+# cross-db
+
+A database manager that runs in your browser and works with PostgreSQL, MySQL and MariaDB, SQLite, MongoDB and Redis.
+
+## Start
+
+You need Node.js 22.24 or newer.
+
+```sh
+npm install
+npm run dev      # API on :4000, UI on http://localhost:5173
+```
+
+To run it as one process:
+
+```sh
+npm run build
+npm start        # http://localhost:4000
+```
+
+## What it does
+
+- Saves connections, with passwords and connection strings encrypted (AES-256-GCM).
+- Browses databases, schemas, tables, views, collections and keys, with their columns, indexes and foreign keys.
+- Shows table data with server-side paging, sorting and filters. Double-click a cell to edit it. Edits wait until you press **Save changes** (Ctrl+S or ⌘S).
+- Runs SQL, MongoDB shell statements and Redis commands with autocomplete, a row limit, a time limit and a Cancel button. Ctrl+Enter or ⌘Enter runs the selection, or everything.
+- Exports the loaded rows as CSV or JSON.
+
+## Security
+
+- **There is no login.** The API listens on `127.0.0.1` only, and refuses other websites and unknown host names. Do not expose it to a network without your own authentication in front.
+- The encryption key is created at `backend/data/secret.key`, next to the data it protects. Anyone who can read that folder can decrypt the passwords. To keep the key elsewhere, set `ENCRYPTION_KEY`. If the key is lost, saved passwords must be entered again.
+- A read-only connection guards against accidents. In PostgreSQL and MySQL a query can switch it off, so use a read-only database user when it matters.
+
+Settings are described in `backend/.env.example`.
+
+## Behaviour worth knowing
+
+- Every run in a query tab gets its own session. A transaction left open at the end of a run is rolled back, so put `BEGIN` and `COMMIT` in the same run.
+- Rows can be edited when the table has a primary key.
+- SQL and Redis edits are saved together or not at all. MongoDB edits are applied one by one and stop at the first failure.
+- MongoDB statements are parsed, not executed as JavaScript, so only literal arguments work (`ObjectId(…)`, `ISODate(…)` and similar are supported).
+- Redis has no way to stop a running command. Cancel stops waiting for it.
+
+## Code
+
+```text
+backend/src/
+  adapters/     IDatabaseAdapter, the factory, and one adapter per engine
+  db/           encrypted connection store
+  routes/       HTTP endpoints and their zod schemas
+  services/     open connections, running and cancelling queries
+  middleware/   origin and host checks, error responses
+  utils/        encryption, SQL building and splitting, shell parsers
+frontend/src/
+  components/   sidebar, connection dialog, query and table tabs, data grid
+  lib/          API client, cell formatting, Monaco setup
+  store/        Zustand store
+```
+
+To add an engine, implement `IDatabaseAdapter`, register it in `adapter.factory.ts`, add its name to `DB_TYPES`, and describe it in `frontend/src/lib/engines.ts`.
+
+## Tests
+
+```sh
+npm test
+```
+
+SQLite and API tests always run. The others run when you point them at a server you can write to. They create and drop objects named `crossdb_*`:
+
+```sh
+TEST_POSTGRES_URL=postgres://user:pass@localhost:5432/test
+TEST_MYSQL_URL=mysql://user:pass@localhost:3306/test
+TEST_MONGO_URL=mongodb://localhost:27017    # uses and drops the database crossdb_test
+TEST_REDIS_URL=redis://localhost:6379       # uses database 9
+```

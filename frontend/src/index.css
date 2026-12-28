@@ -1,0 +1,97 @@
+@import 'tailwindcss';
+
+@theme {
+  --color-base: var(--base);
+  --color-panel: var(--panel);
+  --color-raised: var(--raised);
+  --color-hover: var(--hover);
+  --color-line: var(--line);
+  --color-ink: var(--ink);
+  --color-soft: var(--soft);
+  --color-faint: var(--faint);
+  --color-accent: var(--accent);
+  --color-on-accent: var(--on-accent);
+  --color-good: var(--good);
+  --color-warn: var(--warn);
+  --color-bad: var(--bad);
+  --color-value: var(--value);
+  --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+:root {
+  color-scheme: dark;
+  --base: #15181d;
+  --panel: #1a1e24;
+  --raised: #232830;
+  --hover: #2a303a;
+  --line: #2d333d;
+  --ink: #d9dde4;
+  --soft: #9ca5b3;
+  --faint: #6f7988;
+  --accent: #5aa9e6;
+  --on-accent: #0d1a26;
+  --good: #6cc495;
+  --warn: #e0b25c;
+  --bad: #ee7b78;
+  --value: #8fc7a4;
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+  --base: #ffffff;
+  --panel: #f4f5f7;
+  --raised: #e9ebef;
+  --hover: #e1e4ea;
+  --line: #d5d9e0;
+  --ink: #1f252e;
+  --soft: #55606f;
+  --faint: #7a8493;
+  --accent: #1f6fb2;
+  --on-accent: #ffffff;
+  --good: #23784a;
+  --warn: #8a5f08;
+  --bad: #b93432;
+  --value: #23704a;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+  }
+  body {
+    background: var(--base);
+    color: var(--ink);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -1px;
+  }
+  dialog {
+    margin: auto;
+  }
+  dialog::backdrop {
+    background: rgb(0 0 0 / 0.5);
+  }
+}
+
+/* Column widths live in CSS variables, so resizing does not re-render rows. */
+.grid-cell {
+  flex: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  padding: 0 8px;
+  height: 27px;
+  line-height: 26px;
+}
