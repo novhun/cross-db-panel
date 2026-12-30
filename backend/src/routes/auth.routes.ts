@@ -1,6 +1,7 @@
 import express, { Router, type Request, type RequestHandler } from 'express';
 import { z } from 'zod';
 import { toPublicConnection, type AuthService, type AuthSession } from '../services/authService.js';
+import { checkForUpdate, triggerSelfUpdate, verifyAdminSignature } from '../services/updateService.js';
 import { AppError } from '../utils/errors.js';
 
 declare module 'express-serve-static-core' {
@@ -69,6 +70,29 @@ export function authRoutes(auth: AuthService): Router {
       return;
     }
     res.redirect(303, '/');
+  });
+
+  const requireAdminUpdateAuth = (req: Request) => {
+    if (auth.options.mode === 'sso') {
+      if (!verifyAdminSignature(req, auth.options.ssoSecret)) {
+        throw new AppError(401, 'UNAUTHORIZED', 'Invalid admin update signature');
+      }
+      return;
+    }
+    if (auth.options.mode === 'password') {
+      const session = auth.getSessionFromRequest(req);
+      if (!session) throw new AppError(401, 'UNAUTHORIZED', 'Authentication required');
+    }
+  };
+
+  router.get('/admin/update', async (req, res) => {
+    requireAdminUpdateAuth(req);
+    res.json(await checkForUpdate());
+  });
+
+  router.post('/admin/update', async (req, res) => {
+    requireAdminUpdateAuth(req);
+    res.json(await triggerSelfUpdate());
   });
 
   return router;

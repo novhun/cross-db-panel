@@ -221,12 +221,17 @@ else
     info "Cloning CrossData from ${REPO_URL} (${REPO_BRANCH})..."
     TMP_CLONE="$(mktemp -d)"
     git clone --depth 1 --branch "${REPO_BRANCH}" "${REPO_URL}" "${TMP_CLONE}"
+    git -C "${TMP_CLONE}" rev-parse --short=7 HEAD > "${APP_DIR}/.commit" 2>/dev/null || true
     rsync -a --delete \
       --exclude 'backend/data' \
       --exclude 'backend/.env' \
+      --exclude '.commit' \
       "${TMP_CLONE}/" "${APP_DIR}/"
     rm -rf "${TMP_CLONE}"
   fi
+fi
+if [[ -d "${APP_DIR}/.git" ]]; then
+  git -C "${APP_DIR}" rev-parse --short=7 HEAD > "${APP_DIR}/.commit" 2>/dev/null || true
 fi
 
 info "Installing dependencies and building CrossData..."
@@ -290,7 +295,6 @@ ExecStart=$(command -v node) ${APP_DIR}/backend/dist/server.js
 Restart=always
 RestartSec=3
 LimitNOFILE=65535
-NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ReadWritePaths=${APP_DIR}/backend/data
@@ -302,6 +306,33 @@ EOF
 systemctl daemon-reload
 systemctl enable cross-db.service
 systemctl restart cross-db.service
+
+# ---- 5b. One-click updater service (callable safely from /api/admin/update) ---
+
+cat > /usr/local/bin/cross-db-update <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+exec >> /var/log/cross-db-update.log 2>&1
+echo "[INFO] \$(date -Iseconds) Starting CrossData in-place update..."
+curl -fsSL "https://raw.githubusercontent.com/novhun/cross-db-panel/${REPO_BRANCH}/deploy.sh" | bash
+EOF
+chmod 750 /usr/local/bin/cross-db-update
+
+cat > /etc/systemd/system/cross-db-update.service <<'EOF'
+[Unit]
+Description=CrossData In-Place Self-Updater
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/cross-db-update
+EOF
+
+cat > /etc/sudoers.d/cross-db-update <<EOF
+${APP_USER} ALL=(root) NOPASSWD: /bin/systemctl start --no-block cross-db-update.service
+EOF
+chmod 440 /etc/sudoers.d/cross-db-update
+systemctl daemon-reload
 
 info "Waiting for CrossData API on 127.0.0.1:${PORT}..."
 READY=false
