@@ -13,23 +13,33 @@ import {
   type Sort,
 } from 'mongodb';
 import { badRequest, conflict, describeError } from '../utils/errors.js';
+import { unpackRestoreFile } from '../utils/backup.js';
+import { uriDatabase } from '../utils/connectionUri.js';
 import { parseMongoScript, parseMongoValue, type MongoStatement } from '../utils/mongoShell.js';
 import {
   CONNECT_TIMEOUT_MS,
   COUNT_TIMEOUT_MS,
   INTERNAL_TIMEOUT_MS,
+  type AlterColumnAction,
+  type BackupEntry,
+  type BackupOptions,
+  type BackupPayload,
   type BrowseOptions,
   type BrowseResult,
   type Cell,
   type ColumnInfo,
   type ConnectionConfig,
+  type CreateObjectInput,
   type ExecuteOptions,
   type ExecuteResult,
   type Filter,
   type IDatabaseAdapter,
+  type ObjectKind,
   type ObjectList,
   type ObjectRef,
   type ObjectStructure,
+  type RestoreOptions,
+  type RestoreResult,
   type ResultSet,
   type RowChange,
   type TableColumns,
@@ -199,14 +209,15 @@ export class MongoAdapter implements IDatabaseAdapter {
   }
 
   async listDatabases(): Promise<string[]> {
+    const defaultDb = this.config.database || (this.config.uri ? uriDatabase(this.config.uri) : '');
     try {
       const { databases } = await (await this.connect()).db('admin').admin().listDatabases({ nameOnly: true, authorizedDatabases: true });
       const names = databases.map((database) => database.name);
-      if (this.config.database && !names.includes(this.config.database)) names.unshift(this.config.database);
+      if (defaultDb && !names.includes(defaultDb)) names.unshift(defaultDb);
       return names;
     } catch (error) {
       // Some users may only see the database they were given.
-      if (this.config.database) return [this.config.database];
+      if (defaultDb) return [defaultDb];
       throw error;
     }
   }
@@ -489,6 +500,249 @@ export class MongoAdapter implements IDatabaseAdapter {
 
   private writeResult(documents: Document[], affectedRows: number, command: string): ResultSet {
     return { ...this.documentsResult(documents, 1, command), affectedRows };
+  }
+
+  async backup(options: BackupOptions): Promise<BackupPayload> {
+    if (!options.includeSchema && !options.includeData) {
+      throw badRequest('Select at least schema or data to export');
+    }
+    const dbName = options.database || this.config.database || (this.config.uri ? uriDatabase(this.config.uri) : '');
+    if (!dbName) throw badRequest('Select a database to back up');
+    const database = await this.db(dbName);
+    const list = await database.listCollections({}, { nameOnly: true, authorizedCollections: true }).toArray();
+    const selected = options.objects && options.objects.length > 0 ? new Set(options.objects) : null;
+    const names = list
+      .filter(({ name, type }) => !name.startsWith('system.') && type !== 'view' && (!selected || selected.has(name)))
+      .map(({ name }) => name)
+      .sort((a, b) => a.localeCompare(b));
+
+    const collections: Record<string, { indexes: Document[]; documents: Document[] }> = {};
+    const zipEntries: BackupEntry[] = [];
+    let totalRecords = 0;
+
+    for (const name of names) {
+      const col = database.collection<AnyDocument>(name);
+      const indexes = options.includeSchema
+        ? (await col.indexes().catch(() => []))
+            .filter((idx) => idx.name !== '_id_')
+            .map(({ key, name: idxName, unique, sparse, expireAfterSeconds, partialFilterExpression }) => ({
+              key,
+              ...(idxName && { name: idxName }),
+              ...(unique && { unique }),
+              ...(sparse && { sparse }),
+              ...(expireAfterSeconds !== undefined && { expireAfterSeconds }),
+              ...(partialFilterExpression && { partialFilterExpression }),
+            }))
+        : [];
+      const documents: Document[] = [];
+      if (options.includeData) {
+        const cursor = col.find({}, { promoteValues: false, promoteLongs: false });
+        for await (const doc of cursor) {
+          documents.push(BSON.EJSON.serialize(doc, { relaxed: false }) as Document);
+        }
+        totalRecords += documents.length;
+      }
+      collections[name] = { indexes, documents };
+      zipEntries.push({
+        name: `collections/${name}.json`,
+        content: Buffer.from(JSON.stringify({ name, indexes, documents }, null, 2), 'utf8'),
+      });
+    }
+
+    const createdAt = new Date().toISOString();
+    const manifest = {
+      format: 'crossdata-backup',
+      version: 1,
+      engine: 'mongodb',
+      database: dbName,
+      createdAt,
+      objects: names.length,
+      records: totalRecords,
+      collections: names,
+    };
+    const fullBackup = { ...manifest, collections };
+    const content = Buffer.from(JSON.stringify(fullBackup, null, 2), 'utf8');
+
+    return {
+      kind: 'json',
+      baseName: dbName,
+      content,
+      zipEntries: [{ name: 'manifest.json', content: Buffer.from(JSON.stringify(manifest, null, 2), 'utf8') }, ...zipEntries],
+      stats: { objects: names.length, records: totalRecords },
+    };
+  }
+
+  async restore(options: RestoreOptions): Promise<RestoreResult> {
+    if (this.config.readOnly) throw badRequest('Cannot restore into a read-only connection');
+    const started = Date.now();
+    const dbName = options.database || this.config.database || (this.config.uri ? uriDatabase(this.config.uri) : '');
+    if (!dbName) throw badRequest('Select a target database to restore into');
+    const database = await this.db(dbName);
+    const entries = unpackRestoreFile(options.filename, options.data);
+
+    const parsedCollections = new Map<string, { indexes: Document[]; documents: Document[] }>();
+
+    for (const entry of entries) {
+      if (entry.name.toLowerCase() === 'manifest.json' || !entry.name.toLowerCase().endsWith('.json')) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(entry.content.toString('utf8'));
+      } catch {
+        throw badRequest(`Invalid JSON in ${entry.name}`);
+      }
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const obj = parsed as Record<string, unknown>;
+        if (obj['format'] === 'crossdata-backup') {
+          if (obj['engine'] && obj['engine'] !== 'mongodb') {
+            throw badRequest(`This backup is for ${String(obj['engine'])}, not MongoDB`);
+          }
+          const cols = obj['collections'] as Record<string, { indexes?: Document[]; documents?: Document[] }> | undefined;
+          if (cols && typeof cols === 'object') {
+            for (const [colName, payload] of Object.entries(cols)) {
+              parsedCollections.set(colName, {
+                indexes: Array.isArray(payload?.indexes) ? payload.indexes : [],
+                documents: Array.isArray(payload?.documents) ? payload.documents : [],
+              });
+            }
+          }
+          continue;
+        }
+        if (Array.isArray(obj['documents'])) {
+          const fallbackName = entry.name.split('/').at(-1)?.replace(/\.json$/i, '') ?? '';
+          const colName = typeof obj['name'] === 'string' && obj['name'] ? obj['name'] : fallbackName;
+          if (colName) {
+            parsedCollections.set(colName, {
+              indexes: Array.isArray(obj['indexes']) ? (obj['indexes'] as Document[]) : [],
+              documents: obj['documents'] as Document[],
+            });
+          }
+          continue;
+        }
+      }
+      if (Array.isArray(parsed)) {
+        const colName = entry.name.split('/').at(-1)?.replace(/\.json$/i, '') ?? '';
+        if (colName) parsedCollections.set(colName, { indexes: [], documents: parsed as Document[] });
+      }
+    }
+
+    if (parsedCollections.size === 0) {
+      throw badRequest('No MongoDB collection data found in the uploaded backup');
+    }
+
+    const warnings: string[] = [];
+    let restoredObjects = 0;
+    let executedStatements = 0;
+    let insertedRecords = 0;
+
+    for (const [name, payload] of parsedCollections) {
+      const col = database.collection<AnyDocument>(name);
+      if (options.dropExisting) {
+        await col.drop().catch(() => {});
+      }
+      for (const idx of payload.indexes) {
+        try {
+          const { key, ...idxOpts } = idx;
+          if (key && typeof key === 'object') {
+            await col.createIndex(key as Document, idxOpts);
+            executedStatements++;
+          }
+        } catch (error) {
+          if (!options.continueOnError) throw error;
+          if (warnings.length < 100) warnings.push(`Index on ${name}: ${describeError(error).message}`);
+        }
+      }
+      for (let i = 0; i < payload.documents.length; i += 500) {
+        const batch = payload.documents
+          .slice(i, i + 500)
+          .map((doc) => BSON.EJSON.deserialize(doc, { relaxed: false }) as AnyDocument);
+        try {
+          const result = await col.insertMany(batch as never[], { ordered: !options.continueOnError });
+          insertedRecords += result.insertedCount;
+          executedStatements++;
+        } catch (error) {
+          if (!options.continueOnError) throw error;
+          const bulk = error as { result?: { insertedCount?: number } };
+          if (typeof bulk.result?.insertedCount === 'number') insertedRecords += bulk.result.insertedCount;
+          if (warnings.length < 100) warnings.push(`Collection ${name}: ${describeError(error).message}`);
+        }
+      }
+      restoredObjects++;
+    }
+
+    return {
+      restoredObjects,
+      executedStatements,
+      insertedRecords,
+      warnings,
+      durationMs: Date.now() - started,
+    };
+  }
+
+  async createDatabase(name: string, initialCollection = 'items'): Promise<void> {
+    const database = await this.db(name);
+    await database.createCollection(initialCollection.trim() || 'items');
+  }
+
+  async dropDatabase(name: string): Promise<void> {
+    const database = await this.db(name);
+    await database.dropDatabase();
+  }
+
+  async createObject(input: CreateObjectInput): Promise<void> {
+    const database = await this.db(input.database);
+    const col = await database.createCollection(input.name);
+    for (const field of input.columns ?? []) {
+      if (field.unique && field.name.trim() && field.name.trim() !== '_id') {
+        await col.createIndex({ [field.name.trim()]: 1 }, { unique: true });
+      }
+    }
+  }
+
+  async dropObject(ref: ObjectRef, _kind?: ObjectKind): Promise<void> {
+    const database = await this.db(ref.database);
+    await database.collection(ref.name).drop().catch(() => {});
+  }
+
+  async alterColumn(ref: ObjectRef, action: AlterColumnAction): Promise<void> {
+    const col = await this.collection(ref);
+    switch (action.kind) {
+      case 'add': {
+        const field = action.column.name.trim();
+        if (!field || field === '_id') throw badRequest('Enter a valid field name');
+        let value: unknown = null;
+        if (action.column.defaultValue?.trim()) {
+          try {
+            value = parseMongoValue(action.column.defaultValue.trim());
+          } catch {
+            value = action.column.defaultValue.trim();
+          }
+        }
+        await col.updateMany({ [field]: { $exists: false } }, { $set: { [field]: value } });
+        if (action.column.unique) await col.createIndex({ [field]: 1 }, { unique: true });
+        return;
+      }
+      case 'rename': {
+        if (action.from === '_id' || action.to === '_id') throw badRequest('Cannot rename _id');
+        await col.updateMany({ [action.from]: { $exists: true } }, { $rename: { [action.from]: action.to } });
+        return;
+      }
+      case 'drop': {
+        if (action.name === '_id') throw badRequest('Cannot drop _id');
+        await col.updateMany({ [action.name]: { $exists: true } }, { $unset: { [action.name]: '' } });
+        return;
+      }
+      case 'modify': {
+        const nextName = action.column.name.trim();
+        if (nextName && nextName !== action.name) {
+          if (action.name === '_id' || nextName === '_id') throw badRequest('Cannot rename _id');
+          await col.updateMany({ [action.name]: { $exists: true } }, { $rename: { [action.name]: nextName } });
+        }
+        if (action.column.unique && nextName && nextName !== '_id') {
+          await col.createIndex({ [nextName]: 1 }, { unique: true });
+        }
+        return;
+      }
+    }
   }
 
   async close(): Promise<void> {

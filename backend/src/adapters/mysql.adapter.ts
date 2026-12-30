@@ -2,22 +2,33 @@ import mysql, { type FieldPacket, type ResultSetHeader } from 'mysql2';
 import type { Connection, ConnectionOptions, Pool, RowDataPacket } from 'mysql2/promise';
 import mysqlPromise from 'mysql2/promise';
 import { toCell } from '../utils/cells.js';
-import { conflict, describeError, notFound } from '../utils/errors.js';
+import { extractSqlScripts, unpackRestoreFile } from '../utils/backup.js';
+import { parseMysqlUri } from '../utils/connectionUri.js';
+import { badRequest, conflict, describeError, notFound } from '../utils/errors.js';
 import { buildChange, buildSelect, buildWhere, isIntegerText, type SqlDialect } from '../utils/sql.js';
+import { buildCreateTableFromDraft, buildInsertStatements, formatColumnDraft, quoteIdent, sqlBackupHeader } from '../utils/sqlDump.js';
+import { splitSql } from '../utils/splitSql.js';
 import {
   CONNECT_TIMEOUT_MS,
   COUNT_TIMEOUT_MS,
   INTERNAL_TIMEOUT_MS,
+  type AlterColumnAction,
+  type BackupOptions,
+  type BackupPayload,
   type BrowseOptions,
   type BrowseResult,
   type ColumnInfo,
   type ConnectionConfig,
+  type CreateObjectInput,
   type ExecuteOptions,
   type ExecuteResult,
   type IDatabaseAdapter,
+  type ObjectKind,
   type ObjectList,
   type ObjectRef,
   type ObjectStructure,
+  type RestoreOptions,
+  type RestoreResult,
   type ResultSet,
   type RowChange,
   type TableColumns,
@@ -48,7 +59,29 @@ export class MysqlAdapter implements IDatabaseAdapter {
   constructor(private readonly config: ConnectionConfig) {}
 
   private connectionOptions(database: string): ConnectionOptions {
-    const { host, port, username, password, ssl, sslVerify } = this.config;
+    const { host, port, username, password, ssl, sslVerify, uri } = this.config;
+    if (uri) {
+      const parsed = parseMysqlUri(uri);
+      const targetDatabase = database || parsed.database;
+      const tls = parsed.ssl ?? (ssl ? { rejectUnauthorized: sslVerify } : undefined);
+      return {
+        host: parsed.host,
+        port: parsed.port,
+        user: parsed.user || undefined,
+        password: parsed.password || undefined,
+        ...(targetDatabase && { database: targetDatabase }),
+        ...(tls && { ssl: tls }),
+        allowPublicKeyRetrieval:
+          parsed.allowPublicKeyRetrieval ?? ['localhost', '127.0.0.1', '::1'].includes(parsed.host.toLowerCase()),
+        connectTimeout: CONNECT_TIMEOUT_MS,
+        charset: parsed.charset ?? 'utf8mb4',
+        ...(parsed.timezone && { timezone: parsed.timezone }),
+        dateStrings: true,
+        jsonStrings: true,
+        supportBigNumbers: true,
+        bigNumberStrings: false,
+      };
+    }
     return {
       host,
       port,
@@ -374,6 +407,228 @@ export class MysqlAdapter implements IDatabaseAdapter {
         .on('error', reject)
         .on('end', () => resolve());
     });
+  }
+
+  async backup(options: BackupOptions): Promise<BackupPayload> {
+    if (!options.includeSchema && !options.includeData) {
+      throw badRequest('Select at least schema or data to export');
+    }
+    const database =
+      options.database || this.config.database || (this.config.uri ? parseMysqlUri(this.config.uri).database : '');
+    if (!database) throw badRequest('Select a database to back up');
+
+    const objects = await this.rows<{ name: string; type: string }>(
+      `SELECT table_name AS name, table_type AS type
+       FROM information_schema.tables WHERE table_schema = ? ORDER BY table_name`,
+      [database],
+    );
+    const selected = options.objects && options.objects.length > 0 ? new Set(options.objects) : null;
+    const filtered = objects.filter((item) => !selected || selected.has(item.name));
+    const tables = filtered.filter((item) => !item.type.includes('VIEW'));
+    const views = filtered.filter((item) => item.type.includes('VIEW'));
+
+    const chunks: string[] = [
+      sqlBackupHeader('mysql', database),
+      'SET NAMES utf8mb4;',
+      'SET FOREIGN_KEY_CHECKS = 0;',
+      "SET SQL_MODE = 'NO_AUTO_VALUE_ON_ZERO';",
+      '',
+    ];
+    let totalRecords = 0;
+
+    if (options.dropExisting) {
+      for (const view of views) chunks.push(`DROP VIEW IF EXISTS ${quoteIdent(view.name, 'mysql')};`);
+      for (const table of [...tables].reverse()) chunks.push(`DROP TABLE IF EXISTS ${quoteIdent(table.name, 'mysql')};`);
+      chunks.push('');
+    }
+
+    if (options.includeSchema) {
+      for (const table of tables) {
+        const [created] = await this.rows<Record<string, string>>(`SHOW CREATE TABLE ${this.tableName({ database, name: table.name })}`);
+        const ddl = created?.['Create Table'];
+        if (ddl) chunks.push(`${ddl.replace(/;$/, '')};`, '');
+      }
+    }
+
+    if (options.includeData && tables.length > 0) {
+      const connection = await mysqlPromise.createConnection(this.connectionOptions(database));
+      try {
+        for (const table of tables) {
+          const cols = (await this.columns({ database, name: table.name })).filter((col) => !col.generated);
+          if (cols.length === 0) continue;
+          const colNames = cols.map((col) => col.name);
+          const colExpr = colNames.map((name) => quoteIdent(name, 'mysql')).join(', ');
+          const quotedTable = quoteIdent(table.name, 'mysql');
+          let offset = 0;
+          const pageSize = 500;
+          while (true) {
+            const [rows] = await connection.query<RowDataPacket[]>({
+              sql: `SELECT ${colExpr} FROM ${this.tableName({ database, name: table.name })} LIMIT ${pageSize} OFFSET ${offset}`,
+              rowsAsArray: true,
+            });
+            if (rows.length === 0) break;
+            totalRecords += rows.length;
+            const converted = (rows as unknown as unknown[][]).map((row) => row.map(toCell));
+            chunks.push(...buildInsertStatements(quotedTable, colNames, converted, 'mysql'));
+            if (rows.length < pageSize) break;
+            offset += pageSize;
+          }
+          chunks.push('');
+        }
+      } finally {
+        connection.destroy();
+      }
+    }
+
+    if (options.includeSchema) {
+      for (const view of views) {
+        const [created] = await this.rows<Record<string, string>>(`SHOW CREATE VIEW ${this.tableName({ database, name: view.name })}`);
+        const ddl = created?.['Create View'];
+        if (ddl) chunks.push(`${ddl.replace(/;$/, '')};`, '');
+      }
+      const tableSet = new Set(tables.map((t) => t.name));
+      const triggers = await this.rows<{
+        name: string;
+        timing: string;
+        event: string;
+        table: string;
+        body: string;
+      }>(
+        `SELECT trigger_name AS name, action_timing AS timing, event_manipulation AS event,
+                event_object_table AS \`table\`, action_statement AS body
+         FROM information_schema.triggers WHERE trigger_schema = ? ORDER BY trigger_name`,
+        [database],
+      );
+      for (const trigger of triggers) {
+        if (!tableSet.has(trigger.table)) continue;
+        if (options.dropExisting) chunks.push(`DROP TRIGGER IF EXISTS ${quoteIdent(trigger.name, 'mysql')};`);
+        chunks.push(
+          'DELIMITER ;;',
+          `CREATE TRIGGER ${quoteIdent(trigger.name, 'mysql')} ${trigger.timing} ${trigger.event} ON ${quoteIdent(trigger.table, 'mysql')} FOR EACH ROW ${trigger.body};;`,
+          'DELIMITER ;',
+          '',
+        );
+      }
+    }
+
+    chunks.push('SET FOREIGN_KEY_CHECKS = 1;', '');
+    const content = Buffer.from(chunks.join('\n'), 'utf8');
+    const manifest = Buffer.from(
+      JSON.stringify(
+        {
+          format: 'crossdata-backup',
+          version: 1,
+          engine: 'mysql',
+          database,
+          createdAt: new Date().toISOString(),
+          objects: tables.length + views.length,
+          records: totalRecords,
+          files: [`${database}.sql`],
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+    return {
+      kind: 'sql',
+      baseName: database,
+      content,
+      zipEntries: [
+        { name: 'manifest.json', content: manifest },
+        { name: `${database}.sql`, content },
+      ],
+      stats: { objects: tables.length + views.length, records: totalRecords },
+    };
+  }
+
+  async restore(options: RestoreOptions): Promise<RestoreResult> {
+    if (this.config.readOnly) throw badRequest('Cannot restore into a read-only connection');
+    const started = Date.now();
+    const database =
+      options.database || this.config.database || (this.config.uri ? parseMysqlUri(this.config.uri).database : '');
+    const entries = unpackRestoreFile(options.filename, options.data);
+    const scripts = extractSqlScripts(entries);
+    const connection = await mysqlPromise.createConnection(this.connectionOptions(database));
+    const warnings: string[] = [];
+    let executedStatements = 0;
+    let insertedRecords = 0;
+    let restoredObjects = 0;
+
+    try {
+      for (const script of scripts) {
+        for (const statement of splitSql(script, 'mysql')) {
+          try {
+            const [result] = await connection.query<ResultSetHeader>(statement);
+            executedStatements++;
+            if (/^INSERT\b/i.test(statement) && typeof result?.affectedRows === 'number') {
+              insertedRecords += result.affectedRows;
+            }
+            if (/^CREATE\s+(?:OR\s+REPLACE\s+)?(?:TABLE|VIEW)\b/i.test(statement)) restoredObjects++;
+          } catch (error) {
+            if (!options.continueOnError) throw error;
+            if (warnings.length < 100) warnings.push(describeError(error).message);
+          }
+        }
+      }
+    } finally {
+      connection.destroy();
+    }
+
+    return {
+      restoredObjects,
+      executedStatements,
+      insertedRecords,
+      warnings,
+      durationMs: Date.now() - started,
+    };
+  }
+
+  async createDatabase(name: string): Promise<void> {
+    await this.getPool().query(`CREATE DATABASE ${quoteIdent(name, 'mysql')} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
+  }
+
+  async dropDatabase(name: string): Promise<void> {
+    await this.getPool().query(`DROP DATABASE ${quoteIdent(name, 'mysql')}`);
+  }
+
+  async createObject(input: CreateObjectInput): Promise<void> {
+    const database = input.database || this.config.database;
+    if (!database) throw badRequest('Select a database');
+    const tableExpr = this.tableName({ database, name: input.name });
+    const sql = buildCreateTableFromDraft(tableExpr, input.columns ?? [], 'mysql');
+    await this.getPool().query(sql);
+  }
+
+  async dropObject(ref: ObjectRef, kind?: ObjectKind): Promise<void> {
+    const kw = kind === 'view' ? 'VIEW' : 'TABLE';
+    await this.getPool().query(`DROP ${kw} IF EXISTS ${this.tableName(ref)}`);
+  }
+
+  async alterColumn(ref: ObjectRef, action: AlterColumnAction): Promise<void> {
+    const table = this.tableName(ref);
+    switch (action.kind) {
+      case 'add': {
+        const def = formatColumnDraft(action.column, 'mysql');
+        await this.getPool().query(`ALTER TABLE ${table} ADD COLUMN ${def}`);
+        return;
+      }
+      case 'rename': {
+        await this.getPool().query(
+          `ALTER TABLE ${table} RENAME COLUMN ${quoteIdent(action.from, 'mysql')} TO ${quoteIdent(action.to, 'mysql')}`,
+        );
+        return;
+      }
+      case 'drop': {
+        await this.getPool().query(`ALTER TABLE ${table} DROP COLUMN ${quoteIdent(action.name, 'mysql')}`);
+        return;
+      }
+      case 'modify': {
+        const def = formatColumnDraft(action.column, 'mysql');
+        await this.getPool().query(`ALTER TABLE ${table} CHANGE COLUMN ${quoteIdent(action.name, 'mysql')} ${def}`);
+        return;
+      }
+    }
   }
 
   async close(): Promise<void> {

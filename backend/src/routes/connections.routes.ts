@@ -19,16 +19,17 @@ export function connectionsRoutes(store: LocalStore, manager: ConnectionManager)
     res.json({ version: await manager.test({ ...input, id: 'test' }) });
   });
 
-  /** Tests edits to a saved connection, using its saved password if none is sent. */
+  /** Tests edits to a saved connection, using its saved secrets if none are sent. */
   router.post('/:id/test', async (req, res) => {
     const { id } = idParams.parse(req.params);
-    const input = store.mergeSecrets(id, updateConnectionSchema.parse(req.body));
+    const input = createConnectionSchema.parse(store.mergeSecrets(id, updateConnectionSchema.parse(req.body)));
     res.json({ version: await manager.test({ ...input, id }) });
   });
 
   router.put('/:id', async (req, res) => {
     const { id } = idParams.parse(req.params);
-    const saved = store.update(id, updateConnectionSchema.parse(req.body));
+    const merged = createConnectionSchema.parse(store.mergeSecrets(id, updateConnectionSchema.parse(req.body)));
+    const saved = store.update(id, merged);
     await manager.disconnect(id);
     res.json(saved);
   });

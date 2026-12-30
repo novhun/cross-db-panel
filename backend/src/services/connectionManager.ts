@@ -1,5 +1,17 @@
 import { createAdapter } from '../adapters/adapter.factory.js';
-import type { ConnectionConfig, IDatabaseAdapter, ObjectRef, RowChange } from '../adapters/base.adapter.js';
+import type {
+  AlterColumnAction,
+  BackupOptions,
+  BackupPayload,
+  ConnectionConfig,
+  CreateObjectInput,
+  IDatabaseAdapter,
+  ObjectKind,
+  ObjectRef,
+  RestoreOptions,
+  RestoreResult,
+  RowChange,
+} from '../adapters/base.adapter.js';
 import type { LocalStore } from '../db/localStore.js';
 import { AppError, toDatabaseError } from '../utils/errors.js';
 
@@ -37,9 +49,51 @@ export class ConnectionManager {
     }
   }
 
-  async mutate(id: string, ref: ObjectRef, changes: RowChange[]): Promise<number> {
+  private ensureWritable(id: string): void {
     if (this.store.getPublic(id).readOnly) throw new AppError(403, 'READ_ONLY', 'This connection is read-only');
+  }
+
+  async mutate(id: string, ref: ObjectRef, changes: RowChange[]): Promise<number> {
+    this.ensureWritable(id);
     return this.use(id, (adapter) => adapter.mutate(ref, changes));
+  }
+
+  async backup(id: string, options: BackupOptions): Promise<BackupPayload> {
+    return this.use(id, (adapter) => adapter.backup(options));
+  }
+
+  async restore(id: string, options: RestoreOptions): Promise<RestoreResult> {
+    this.ensureWritable(id);
+    return this.use(id, (adapter) => adapter.restore(options));
+  }
+
+  async createDatabase(id: string, name: string, initialCollection?: string): Promise<void> {
+    this.ensureWritable(id);
+    return this.use(id, (adapter) => adapter.createDatabase(name, initialCollection));
+  }
+
+  async dropDatabase(id: string, name: string): Promise<void> {
+    this.ensureWritable(id);
+    return this.use(id, (adapter) => adapter.dropDatabase(name));
+  }
+
+  async createObject(id: string, input: CreateObjectInput): Promise<void> {
+    this.ensureWritable(id);
+    return this.use(id, (adapter) => adapter.createObject(input));
+  }
+
+  async dropObject(id: string, ref: ObjectRef, kind?: ObjectKind): Promise<void> {
+    this.ensureWritable(id);
+    return this.use(id, (adapter) => adapter.dropObject(ref, kind));
+  }
+
+  async alterColumn(id: string, ref: ObjectRef, action: AlterColumnAction): Promise<void> {
+    this.ensureWritable(id);
+    return this.use(id, (adapter) => adapter.alterColumn(ref, action));
+  }
+
+  getPublicConnection(id: string) {
+    return this.store.getPublic(id);
   }
 
   /** Tries a profile that is not saved, and always closes it. */

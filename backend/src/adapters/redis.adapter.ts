@@ -1,21 +1,30 @@
 import { Redis, type RedisOptions } from 'ioredis';
 import { bytesToCell, fromCell } from '../utils/cells.js';
+import { unpackRestoreFile } from '../utils/backup.js';
+import { redisUriDatabase, withRedisUriDatabase } from '../utils/connectionUri.js';
 import { AppError, badRequest, conflict, describeError, notFound } from '../utils/errors.js';
 import { parseRedisScript } from '../utils/redisCommands.js';
 import {
   CONNECT_TIMEOUT_MS,
   INTERNAL_TIMEOUT_MS,
+  type AlterColumnAction,
+  type BackupOptions,
+  type BackupPayload,
   type BrowseOptions,
   type BrowseResult,
   type Cell,
   type ColumnInfo,
   type ConnectionConfig,
+  type CreateObjectInput,
   type ExecuteOptions,
   type ExecuteResult,
   type IDatabaseAdapter,
+  type ObjectKind,
   type ObjectList,
   type ObjectRef,
   type ObjectStructure,
+  type RestoreOptions,
+  type RestoreResult,
   type ResultSet,
   type RowChange,
   type TableColumns,
@@ -72,21 +81,15 @@ export class RedisAdapter implements IDatabaseAdapter {
   constructor(private readonly config: ConnectionConfig) {}
 
   private index(database: string): number {
-    const text = database || this.config.database || '0';
+    const text = database || this.config.database || (this.config.uri ? redisUriDatabase(this.config.uri) : '') || '0';
     if (!/^\d{1,5}$/.test(text)) throw badRequest('A Redis database is a number');
     return Number(text);
   }
 
   private newClient(db: number, options: RedisOptions = {}): { client: Redis; ready: Promise<void> } {
-    const { host, port, username, password, ssl, sslVerify } = this.config;
+    const { host, port, username, password, ssl, sslVerify, uri } = this.config;
     let lastError: Error | undefined;
-    const client = new Redis({
-      host,
-      port,
-      db,
-      ...(username && { username }),
-      ...(password && { password }),
-      ...(ssl && { tls: { rejectUnauthorized: sslVerify } }),
+    const baseOptions: RedisOptions = {
       connectionName: 'cross-db',
       connectTimeout: CONNECT_TIMEOUT_MS,
       commandTimeout: INTERNAL_TIMEOUT_MS,
@@ -94,7 +97,21 @@ export class RedisAdapter implements IDatabaseAdapter {
       lazyConnect: true,
       retryStrategy: () => null,
       ...options,
-    });
+    };
+    const client = uri
+      ? new Redis(withRedisUriDatabase(uri, db), {
+          ...(ssl && !/^rediss:\/\//i.test(uri) && { tls: { rejectUnauthorized: sslVerify } }),
+          ...baseOptions,
+        })
+      : new Redis({
+          host,
+          port,
+          db,
+          ...(username && { username }),
+          ...(password && { password }),
+          ...(ssl && { tls: { rejectUnauthorized: sslVerify } }),
+          ...baseOptions,
+        });
     // "Connection is closed." hides the reason, so keep the real error.
     client.on('error', (error: Error) => (lastError = error));
     const ready = client.connect().catch((error: Error) => {
@@ -418,6 +435,284 @@ export class RedisAdapter implements IDatabaseAdapter {
       affectedRows: null,
       command,
     };
+  }
+
+  async backup(options: BackupOptions): Promise<BackupPayload> {
+    if (!options.includeSchema && !options.includeData) {
+      throw badRequest('Select at least schema or data to export');
+    }
+    const dbIndex = this.index(options.database);
+    const client = await this.client(String(dbIndex));
+    const keys: string[] = [];
+
+    if (options.objects && options.objects.length > 0) {
+      keys.push(...options.objects);
+    } else {
+      let cursor = '0';
+      const maxBackupKeys = 100_000;
+      do {
+        const [next, batch] = await client.scan(cursor, 'COUNT', 1000);
+        cursor = next;
+        for (const key of batch) keys.push(key);
+      } while (cursor !== '0' && keys.length < maxBackupKeys);
+      keys.sort();
+    }
+
+    interface RedisBackupKey {
+      key: string;
+      type: KeyType;
+      pttl: number;
+      value: unknown;
+    }
+
+    const dumped: RedisBackupKey[] = [];
+    if (options.includeData) {
+      for (const key of keys) {
+        const type = await client.type(key);
+        if (!(type in COLUMNS)) continue;
+        const pttl = await client.pttl(key);
+        let value: unknown;
+        switch (type as KeyType) {
+          case 'string': {
+            const buf = await client.getBuffer(key);
+            if (buf === null) continue;
+            value = buf.toString('base64');
+            break;
+          }
+          case 'list': {
+            const items = await client.lrangeBuffer(key, 0, -1);
+            value = items.map((item) => item.toString('base64'));
+            break;
+          }
+          case 'set': {
+            const members = await client.smembersBuffer(key);
+            value = members.map((item) => item.toString('base64'));
+            break;
+          }
+          case 'zset': {
+            const flat = (await client.callBuffer('ZRANGE', key, 0, -1, 'WITHSCORES')) as Buffer[];
+            const pairs: [string, number][] = [];
+            for (let i = 0; i < flat.length; i += 2) {
+              pairs.push([flat[i]!.toString('base64'), Number(flat[i + 1]!.toString())]);
+            }
+            value = pairs;
+            break;
+          }
+          case 'hash': {
+            const flat = (await client.callBuffer('HGETALL', key)) as Buffer[];
+            const entries: [string, string][] = [];
+            for (let i = 0; i < flat.length; i += 2) {
+              entries.push([flat[i]!.toString('base64'), flat[i + 1]!.toString('base64')]);
+            }
+            value = entries;
+            break;
+          }
+          case 'stream': {
+            const streamEntries = (await client.callBuffer('XRANGE', key, '-', '+')) as [Buffer, Buffer[]][];
+            value = streamEntries.map(([id, flat]) => [id.toString(), flat.map((buf) => buf.toString('base64'))]);
+            break;
+          }
+        }
+        dumped.push({ key, type: type as KeyType, pttl, value });
+      }
+    }
+
+    const baseName = `redis-db${dbIndex}`;
+    const createdAt = new Date().toISOString();
+    const manifest = {
+      format: 'crossdata-backup',
+      version: 1,
+      engine: 'redis',
+      database: String(dbIndex),
+      createdAt,
+      objects: dumped.length,
+      records: dumped.length,
+      files: ['keys.json'],
+    };
+    const full = { ...manifest, keys: dumped };
+    const content = Buffer.from(JSON.stringify(full, null, 2), 'utf8');
+
+    return {
+      kind: 'json',
+      baseName,
+      content,
+      zipEntries: [
+        { name: 'manifest.json', content: Buffer.from(JSON.stringify(manifest, null, 2), 'utf8') },
+        { name: 'keys.json', content },
+      ],
+      stats: { objects: dumped.length, records: dumped.length },
+    };
+  }
+
+  async restore(options: RestoreOptions): Promise<RestoreResult> {
+    if (this.config.readOnly) throw badRequest('Cannot restore into a read-only connection');
+    const started = Date.now();
+    const dbIndex = this.index(options.database);
+    const client = await this.client(String(dbIndex));
+    const entries = unpackRestoreFile(options.filename, options.data);
+
+    const jsonEntry =
+      entries.find((entry) => entry.name.toLowerCase().endsWith('keys.json')) ??
+      entries.find((entry) => entry.name.toLowerCase() !== 'manifest.json' && entry.name.toLowerCase().endsWith('.json'));
+    if (!jsonEntry) throw badRequest('No Redis JSON backup file found in the uploaded archive');
+
+    let parsed: { format?: string; engine?: string; keys?: { key: string; type: KeyType; pttl?: number; value: unknown }[] };
+    try {
+      parsed = JSON.parse(jsonEntry.content.toString('utf8')) as typeof parsed;
+    } catch {
+      throw badRequest(`Invalid JSON in ${jsonEntry.name}`);
+    }
+    if (parsed.engine && parsed.engine !== 'redis') {
+      throw badRequest(`This backup is for ${parsed.engine}, not Redis`);
+    }
+    if (!Array.isArray(parsed.keys)) {
+      throw badRequest('Backup file does not contain a Redis keys array');
+    }
+
+    const warnings: string[] = [];
+    let restoredObjects = 0;
+    let executedStatements = 0;
+
+    for (const item of parsed.keys) {
+      try {
+        if (options.dropExisting || item.type !== 'string') {
+          await client.del(item.key);
+        }
+        switch (item.type) {
+          case 'string':
+            await client.set(item.key, Buffer.from(String(item.value), 'base64'));
+            break;
+          case 'list': {
+            const list = (item.value as string[]).map((v) => Buffer.from(v, 'base64'));
+            if (list.length > 0) await client.rpush(item.key, ...list);
+            break;
+          }
+          case 'set': {
+            const members = (item.value as string[]).map((v) => Buffer.from(v, 'base64'));
+            if (members.length > 0) await client.sadd(item.key, ...members);
+            break;
+          }
+          case 'zset': {
+            const args: (string | number | Buffer)[] = [];
+            for (const [member, score] of item.value as [string, number][]) {
+              args.push(score, Buffer.from(member, 'base64'));
+            }
+            if (args.length > 0) await client.zadd(item.key, ...(args as [number, Buffer]));
+            break;
+          }
+          case 'hash': {
+            const args: Buffer[] = [];
+            for (const [field, val] of item.value as [string, string][]) {
+              args.push(Buffer.from(field, 'base64'), Buffer.from(val, 'base64'));
+            }
+            if (args.length > 0) await client.call('HSET', item.key, ...args);
+            break;
+          }
+          case 'stream': {
+            for (const [id, flat] of item.value as [string, string[]][]) {
+              const args = flat.map((v) => Buffer.from(v, 'base64'));
+              if (args.length > 0) await client.call('XADD', item.key, id, ...args);
+            }
+            break;
+          }
+        }
+        if (typeof item.pttl === 'number' && item.pttl > 0) {
+          await client.pexpire(item.key, item.pttl);
+        }
+        restoredObjects++;
+        executedStatements++;
+      } catch (error) {
+        if (!options.continueOnError) throw error;
+        if (warnings.length < 100) warnings.push(`Key ${item.key}: ${describeError(error).message}`);
+      }
+    }
+
+    return {
+      restoredObjects,
+      executedStatements,
+      insertedRecords: restoredObjects,
+      warnings,
+      durationMs: Date.now() - started,
+    };
+  }
+
+  async createDatabase(): Promise<void> {
+    throw badRequest('Redis uses fixed numbered databases (db0, db1, …).');
+  }
+
+  async dropDatabase(): Promise<void> {
+    throw badRequest('Redis databases cannot be dropped. Run FLUSHDB in a query tab if you want to clear a Redis DB.');
+  }
+
+  async createObject(input: CreateObjectInput): Promise<void> {
+    const client = await this.client(input.database);
+    const key = input.name.trim();
+    if (!key) throw badRequest('Enter a key name');
+    const type = input.redisType ?? 'string';
+    const raw = input.redisValue ?? '';
+    switch (type) {
+      case 'string':
+        await client.set(key, raw);
+        return;
+      case 'hash': {
+        const parsed = raw.trim() ? (JSON.parse(raw) as Record<string, unknown>) : { field: '' };
+        const entries = Object.entries(parsed).flatMap(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v)]);
+        if (entries.length === 0) throw badRequest('Provide at least one hash field');
+        await client.call('HSET', key, ...entries);
+        return;
+      }
+      case 'list': {
+        const items = raw.trim().startsWith('[') ? (JSON.parse(raw) as unknown[]).map(String) : [raw];
+        await client.rpush(key, ...items);
+        return;
+      }
+      case 'set': {
+        const members = raw.trim().startsWith('[') ? (JSON.parse(raw) as unknown[]).map(String) : [raw];
+        await client.sadd(key, ...members);
+        return;
+      }
+      case 'zset':
+        await client.zadd(key, 0, raw || 'member');
+        return;
+    }
+  }
+
+  async dropObject(ref: ObjectRef, _kind?: ObjectKind): Promise<void> {
+    const client = await this.client(ref.database);
+    await client.del(ref.name);
+  }
+
+  async alterColumn(ref: ObjectRef, action: AlterColumnAction): Promise<void> {
+    const client = await this.client(ref.database);
+    const type = await client.type(ref.name);
+    if (type !== 'hash') throw badRequest('Column/field actions in Redis apply only to hash keys');
+    switch (action.kind) {
+      case 'add':
+        await client.hset(ref.name, action.column.name.trim(), action.column.defaultValue ?? '');
+        return;
+      case 'drop':
+        await client.hdel(ref.name, action.name);
+        return;
+      case 'rename': {
+        const val = await client.hgetBuffer(ref.name, action.from);
+        if (val !== null) {
+          await client.hset(ref.name, action.to, val);
+          await client.hdel(ref.name, action.from);
+        }
+        return;
+      }
+      case 'modify': {
+        const nextName = action.column.name.trim();
+        if (nextName && nextName !== action.name) {
+          const val = await client.hgetBuffer(ref.name, action.name);
+          if (val !== null) {
+            await client.hset(ref.name, nextName, val);
+            await client.hdel(ref.name, action.name);
+          }
+        }
+        return;
+      }
+    }
   }
 
   async close(): Promise<void> {

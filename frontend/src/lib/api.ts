@@ -1,15 +1,23 @@
 import type {
+  AlterColumnAction,
+  BackupRequest,
   BrowseResult,
   Connection,
   ConnectionInput,
+  ConvertRequest,
+  CreateObjectInput,
+  DbObject,
   Filter,
+  LiveTransferRequest,
   ObjectList,
   ObjectRef,
   ObjectStructure,
   QueryResponse,
+  RestoreResult,
   RowChange,
   Sort,
   TableColumns,
+  TransferResult,
 } from './types';
 
 export class ApiError extends Error {
@@ -81,4 +89,97 @@ export const api = {
   query: (id: string, body: { queryId: string; database: string; text: string; maxRows: number; timeoutMs: number }) =>
     request<QueryResponse>('POST', `/connections/${id}/query`, body),
   cancelQuery: (queryId: string) => request<{ cancelled: boolean }>('POST', `/queries/${queryId}/cancel`),
+
+  async backup(id: string, body: BackupRequest): Promise<{ blob: Blob; filename: string; objects: number; records: number }> {
+    let response: Response;
+    try {
+      response = await fetch(`/api/connections/${id}/backup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    } catch {
+      throw new ApiError('OFFLINE', 'Cannot reach the CrossData server. Check that it is running.');
+    }
+    if (!response.ok) {
+      const data = (await response.json().catch(() => null)) as { error?: { code: string; message: string } } | null;
+      throw new ApiError(
+        data?.error?.code ?? 'BACKUP_FAILED',
+        data?.error?.message ?? 'Backup failed.',
+      );
+    }
+    const disposition = response.headers.get('Content-Disposition') ?? '';
+    const match = /filename="([^"]+)"/.exec(disposition);
+    const filename = match?.[1] ?? `backup.${body.format}`;
+    const objects = Number(response.headers.get('X-Backup-Objects') ?? 0);
+    const records = Number(response.headers.get('X-Backup-Records') ?? 0);
+    return { blob: await response.blob(), filename, objects, records };
+  },
+
+  async restore(
+    id: string,
+    options: { database: string; file: File; continueOnError: boolean; dropExisting: boolean },
+  ): Promise<RestoreResult> {
+    const query = params({
+      database: options.database,
+      filename: options.file.name,
+      continueOnError: String(options.continueOnError),
+      dropExisting: String(options.dropExisting),
+    });
+    let response: Response;
+    try {
+      response = await fetch(`/api/connections/${id}/restore?${query}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: options.file,
+      });
+    } catch {
+      throw new ApiError('OFFLINE', 'Cannot reach the CrossData server. Check that it is running.');
+    }
+    const data = (await response.json().catch(() => null)) as (RestoreResult & { error?: { code: string; message: string } }) | null;
+    if (!response.ok) {
+      throw new ApiError(
+        data?.error?.code ?? 'RESTORE_FAILED',
+        data?.error?.message ?? 'Restore failed.',
+      );
+    }
+    return data as RestoreResult;
+  },
+
+  createDatabase: (id: string, name: string, initialCollection?: string) =>
+    request<{ created: string }>('POST', `/connections/${id}/databases`, { name, ...(initialCollection && { initialCollection }) }),
+  dropDatabase: (id: string, name: string) => request<void>('DELETE', `/connections/${id}/databases`, { name }),
+  createObject: (id: string, input: CreateObjectInput) => request<{ created: string }>('POST', `/connections/${id}/objects`, input),
+  dropObject: (id: string, ref: ObjectRef, kind?: DbObject['kind']) =>
+    request<void>('DELETE', `/connections/${id}/objects`, { ref, ...(kind && { kind }) }),
+  alterColumn: (id: string, ref: ObjectRef, action: AlterColumnAction) =>
+    request<{ ok: boolean }>('POST', `/connections/${id}/columns`, { ref, action }),
+
+  async convertExport(
+    id: string,
+    body: ConvertRequest,
+  ): Promise<{ blob: Blob; filename: string; objects: number; records: number }> {
+    let response: Response;
+    try {
+      response = await fetch(`/api/connections/${id}/convert`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    } catch {
+      throw new ApiError('OFFLINE', 'Cannot reach the CrossData server. Check that it is running.');
+    }
+    if (!response.ok) {
+      const data = (await response.json().catch(() => null)) as { error?: { code: string; message: string } } | null;
+      throw new ApiError(data?.error?.code ?? 'CONVERT_FAILED', data?.error?.message ?? 'Conversion failed.');
+    }
+    const disposition = response.headers.get('Content-Disposition') ?? '';
+    const match = /filename="([^"]+)"/.exec(disposition);
+    const filename = match?.[1] ?? `converted.${body.format}`;
+    const objects = Number(response.headers.get('X-Backup-Objects') ?? 0);
+    const records = Number(response.headers.get('X-Backup-Records') ?? 0);
+    return { blob: await response.blob(), filename, objects, records };
+  },
+
+  transferLive: (body: LiveTransferRequest) => request<TransferResult>('POST', '/transfer', body),
 };

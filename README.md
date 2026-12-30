@@ -27,11 +27,11 @@ npm start        # http://localhost:4000
 
 ## What it does
 
-- Saves connections, with passwords and connection strings encrypted (AES-256-GCM).
-- Browses databases, schemas, tables, views, collections and keys, with their columns, indexes and foreign keys.
+- Saves connections (host/port or connection strings for every engine), with passwords and connection strings encrypted (AES-256-GCM).
+- Browses and manages databases, schemas, tables, views, collections, keys and columns/fields (create/drop databases and tables, add/rename/alter/drop columns).
 - Shows table data with server-side paging, sorting and filters. Double-click a cell to edit it. Edits wait until you press **Save changes** (Ctrl+S or ⌘S).
 - Runs SQL, MongoDB shell statements and Redis commands with autocomplete, a row limit, a time limit and a Cancel button. Ctrl+Enter or ⌘Enter runs the selection, or everything.
-- Exports the loaded rows as CSV or JSON.
+- Exports the loaded rows as CSV or JSON, backs up or restores full databases (`.sql`, `.json`, `.zip`, `.gz`), and converts or live-transfers databases between any supported engines.
 
 ## Security
 

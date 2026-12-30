@@ -283,7 +283,13 @@ export function TableTab({ tab, connection, visible }: { tab: Extract<Tab, { kin
       </div>
 
       {view === 'structure' ? (
-        <StructureView connectionId={connection.id} objectRef={tab.ref} version={version} />
+        <StructureView
+          connection={connection}
+          objectRef={tab.ref}
+          objectKind={tab.objectKind}
+          version={version}
+          onChanged={() => setVersion((current) => current + 1)}
+        />
       ) : (
         <>
           {draftFilters.length > 0 && (

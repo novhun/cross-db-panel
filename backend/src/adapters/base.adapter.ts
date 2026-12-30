@@ -1,6 +1,71 @@
 export const DB_TYPES = ['mysql', 'postgres', 'sqlite', 'mongodb', 'redis'] as const;
 export type DbType = (typeof DB_TYPES)[number];
 
+export const BACKUP_FORMATS = ['sql', 'json', 'zip', 'gz'] as const;
+export type BackupFormat = (typeof BACKUP_FORMATS)[number];
+
+export interface BackupOptions {
+  database: string;
+  includeSchema: boolean;
+  includeData: boolean;
+  dropExisting: boolean;
+  objects?: string[];
+}
+
+export interface BackupEntry {
+  name: string;
+  content: Buffer;
+}
+
+export interface BackupPayload {
+  kind: 'sql' | 'json';
+  baseName: string;
+  content: Buffer;
+  zipEntries: BackupEntry[];
+  stats: { objects: number; records: number };
+}
+
+export interface RestoreOptions {
+  database: string;
+  filename: string;
+  data: Buffer;
+  continueOnError: boolean;
+  dropExisting: boolean;
+}
+
+export interface RestoreResult {
+  restoredObjects: number;
+  executedStatements: number;
+  insertedRecords: number;
+  warnings: string[];
+  durationMs: number;
+}
+
+export interface ColumnDraft {
+  name: string;
+  type: string;
+  nullable: boolean;
+  primaryKey?: boolean;
+  autoIncrement?: boolean;
+  unique?: boolean;
+  defaultValue?: string;
+}
+
+export interface CreateObjectInput {
+  database: string;
+  schema?: string;
+  name: string;
+  columns?: ColumnDraft[];
+  redisType?: 'string' | 'hash' | 'list' | 'set' | 'zset';
+  redisValue?: string;
+}
+
+export type AlterColumnAction =
+  | { kind: 'add'; column: ColumnDraft }
+  | { kind: 'rename'; from: string; to: string }
+  | { kind: 'modify'; name: string; column: ColumnDraft }
+  | { kind: 'drop'; name: string };
+
 /** A connection profile with its secrets decrypted. Never sent to the client. */
 export interface ConnectionConfig {
   id: string;
@@ -14,7 +79,7 @@ export interface ConnectionConfig {
   database: string;
   /** SQLite only. */
   filePath: string;
-  /** MongoDB only: a full connection string, used instead of host and port. */
+  /** Optional full connection string, used instead of host and port. */
   uri: string;
   /** MongoDB only. */
   authSource: string;
@@ -186,6 +251,20 @@ export interface IDatabaseAdapter {
   mutate(ref: ObjectRef, changes: RowChange[]): Promise<number>;
   /** Runs user-written text in its own session. */
   execute(text: string, options: ExecuteOptions): Promise<ExecuteResult>;
+  /** Exports schema and/or data for a database. */
+  backup(options: BackupOptions): Promise<BackupPayload>;
+  /** Restores a backup file (.sql, .json, .zip, .gz) into a database. */
+  restore(options: RestoreOptions): Promise<RestoreResult>;
+  /** Creates a new database (PostgreSQL, MySQL, MongoDB). */
+  createDatabase(name: string, initialCollection?: string): Promise<void>;
+  /** Drops a database (PostgreSQL, MySQL, MongoDB). */
+  dropDatabase(name: string): Promise<void>;
+  /** Creates a table, collection, or Redis key. */
+  createObject(input: CreateObjectInput): Promise<void>;
+  /** Drops a table, view, collection, or Redis key. */
+  dropObject(ref: ObjectRef, kind?: ObjectKind): Promise<void>;
+  /** Adds, renames, alters, or drops a column/field. */
+  alterColumn(ref: ObjectRef, action: AlterColumnAction): Promise<void>;
   close(): Promise<void>;
 }
 

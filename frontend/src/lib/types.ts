@@ -116,3 +116,81 @@ export interface TableColumns {
   table: string;
   columns: string[];
 }
+
+export type BackupFormat = 'sql' | 'json' | 'zip' | 'gz';
+
+export interface BackupRequest {
+  database: string;
+  format: BackupFormat;
+  includeSchema: boolean;
+  includeData: boolean;
+  dropExisting: boolean;
+  objects?: string[];
+}
+
+export interface RestoreResult {
+  restoredObjects: number;
+  executedStatements: number;
+  insertedRecords: number;
+  warnings: string[];
+  durationMs: number;
+}
+
+export interface ColumnDraft {
+  name: string;
+  type: string;
+  nullable: boolean;
+  primaryKey?: boolean;
+  autoIncrement?: boolean;
+  unique?: boolean;
+  defaultValue?: string;
+}
+
+export interface CreateObjectInput {
+  database: string;
+  schema?: string;
+  name: string;
+  columns?: ColumnDraft[];
+  redisType?: 'string' | 'hash' | 'list' | 'set' | 'zset';
+  redisValue?: string;
+}
+
+export type AlterColumnAction =
+  | { kind: 'add'; column: ColumnDraft }
+  | { kind: 'rename'; from: string; to: string }
+  | { kind: 'modify'; name: string; column: ColumnDraft }
+  | { kind: 'drop'; name: string };
+
+export interface ConvertRequest {
+  database: string;
+  targetType: DbType;
+  targetDatabase?: string;
+  format: BackupFormat;
+  includeSchema: boolean;
+  includeData: boolean;
+  dropExisting: boolean;
+  objects?: string[];
+}
+
+export interface LiveTransferRequest {
+  sourceConnectionId: string;
+  sourceDatabase: string;
+  targetConnectionId: string;
+  targetDatabase: string;
+  includeSchema: boolean;
+  includeData: boolean;
+  dropExisting: boolean;
+  continueOnError: boolean;
+  objects?: string[];
+}
+
+export interface TransferResult {
+  sourceType: DbType;
+  targetType: DbType;
+  tables: { name: string; records: number }[];
+  restoredObjects: number;
+  executedStatements: number;
+  insertedRecords: number;
+  warnings: string[];
+  durationMs: number;
+}

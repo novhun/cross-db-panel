@@ -105,3 +105,275 @@ it('browses, edits, queries and cancels end to end', async () => {
   expect((await call('POST', `/queries/${queryId}/cancel`)).body).toEqual({ cancelled: true });
   expect((await running).body.error.code).toBe('CANCELLED');
 });
+
+it('supports encrypted connection strings for all database engines', async () => {
+  const pgUri = await call('POST', '/connections', {
+    name: 'pg-uri',
+    type: 'postgres',
+    uri: 'postgresql://u:topsecret-uri-pw@db.example:5432/app?sslmode=require',
+  });
+  expect(pgUri.status).toBe(201);
+  expect(pgUri.body).toMatchObject({ name: 'pg-uri', hasUri: true, hasPassword: false });
+  expect(JSON.stringify(pgUri.body)).not.toContain('topsecret-uri-pw');
+  const stored = path.join(folder, 'data', 'cross-db.sqlite');
+  expect(readFileSync(stored).includes('topsecret-uri-pw')).toBe(false);
+
+  // Updating without sending uri preserves the saved connection string.
+  const renamed = await call('PUT', `/connections/${pgUri.body.id}`, { name: 'pg-uri-2', type: 'postgres' });
+  expect(renamed.status).toBe(200);
+  expect(renamed.body).toMatchObject({ name: 'pg-uri-2', hasUri: true });
+
+  // Switching to host/port clears the saved URI; mismatched schemes are rejected.
+  const mysqlUri = await call('POST', '/connections', { name: 'my-uri', type: 'mysql', uri: 'mysql://root:pw@localhost:3306/app' });
+  expect(mysqlUri.status).toBe(201);
+  const redisUri = await call('POST', '/connections', { name: 're-uri', type: 'redis', uri: 'rediss://:pw@cache.example:6379/2' });
+  expect(redisUri.status).toBe(201);
+  expect((await call('POST', '/connections', { name: 'bad', type: 'postgres', uri: 'mysql://localhost:3306/app' })).status).toBe(400);
+  expect((await call('POST', '/connections', { name: 'bad', type: 'redis', uri: 'postgres://localhost:5432/app' })).status).toBe(400);
+
+  // SQLite connection string works end to end.
+  const sqliteUri = await call('POST', '/connections', { name: 'lite-uri', type: 'sqlite', uri: `sqlite://${file}` });
+  expect(sqliteUri.status).toBe(201);
+  expect((await call('POST', `/connections/${sqliteUri.body.id}/connect`)).body.version).toMatch(/^SQLite 3/);
+  const res = await call('POST', `/connections/${sqliteUri.body.id}/query`, { queryId: randomUUID(), text: 'SELECT count(*) AS n FROM items' });
+  expect(res.body.results[0].rows).toEqual([[2]]);
+
+  for (const id of [pgUri.body.id, mysqlUri.body.id, redisUri.body.id, sqliteUri.body.id]) {
+    expect((await call('DELETE', `/connections/${id}`)).status).toBe(204);
+  }
+});
+
+it('backs up and restores databases in .sql, .zip, and .gz formats', async () => {
+  const srcFile = path.join(folder, 'backup-src.sqlite');
+  const dstFile = path.join(folder, 'backup-dst.sqlite');
+  new Database(srcFile)
+    .exec(`
+      CREATE TABLE authors (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);
+      CREATE TABLE books (
+        id INTEGER PRIMARY KEY,
+        author_id INTEGER NOT NULL REFERENCES authors(id),
+        title TEXT NOT NULL,
+        raw BLOB
+      );
+      CREATE VIEW book_titles AS SELECT b.title, a.name AS author FROM books b JOIN authors a ON a.id = b.author_id;
+      INSERT INTO authors (name) VALUES ('O''Brien'), ('Line1\nLine2');
+      INSERT INTO books (id, author_id, title, raw) VALUES (1, 1, 'First', X'DEADBEEF'), (2, 2, 'Second', NULL);
+    `)
+    .close();
+  new Database(dstFile).close();
+
+  const src = (await call('POST', '/connections', { name: 'src', type: 'sqlite', filePath: srcFile })).body as { id: string };
+  const dst = (await call('POST', '/connections', { name: 'dst', type: 'sqlite', filePath: dstFile })).body as { id: string };
+  const ro = (await call('POST', '/connections', { name: 'ro', type: 'sqlite', filePath: dstFile, readOnly: true })).body as { id: string };
+
+  const download = async (format: 'sql' | 'zip' | 'gz', dropExisting = false) => {
+    const res = await fetch(`${base}/connections/${src.id}/backup`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ database: 'main', format, includeSchema: true, includeData: true, dropExisting }),
+    });
+    expect(res.status).toBe(200);
+    return {
+      headers: res.headers,
+      data: Buffer.from(await res.arrayBuffer()),
+    };
+  };
+
+  // 1. Backup as .zip and restore into empty destination database.
+  const zipBackup = await download('zip');
+  expect(zipBackup.headers.get('content-type')).toBe('application/zip');
+  expect(zipBackup.headers.get('content-disposition')).toMatch(/\.zip"/);
+  expect(zipBackup.headers.get('x-backup-records')).toBe('4');
+
+  // Read-only connection refuses restore.
+  const roRes = await fetch(`${base}/connections/${ro.id}/restore?database=main&filename=backup.zip`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/octet-stream' },
+    body: zipBackup.data,
+  });
+  expect(roRes.status).toBe(403);
+
+  const restoredZip = await fetch(`${base}/connections/${dst.id}/restore?database=main&filename=backup.zip`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/octet-stream' },
+    body: zipBackup.data,
+  });
+  expect(restoredZip.status).toBe(200);
+  const zipSummary = (await restoredZip.json()) as { restoredObjects: number; insertedRecords: number; warnings: string[] };
+  expect(zipSummary.restoredObjects).toBe(3); // 2 tables + 1 view
+  expect(zipSummary.warnings).toEqual([]);
+
+  const checkView = await call('POST', `/connections/${dst.id}/query`, {
+    queryId: randomUUID(),
+    text: 'SELECT title, author FROM book_titles ORDER BY title',
+  });
+  expect(checkView.body.results[0].rows).toEqual([
+    ['First', "O'Brien"],
+    ['Second', 'Line1\nLine2'],
+  ]);
+  const checkBlob = await call('POST', `/connections/${dst.id}/query`, {
+    queryId: randomUUID(),
+    text: 'SELECT hex(raw) AS h FROM books WHERE id = 1',
+  });
+  expect(checkBlob.body.results[0].rows).toEqual([['DEADBEEF']]);
+
+  // 2. Backup as .sql.gz with DROP statements and restore cleanly over existing tables.
+  const gzBackup = await download('gz', true);
+  expect(gzBackup.headers.get('content-type')).toBe('application/gzip');
+  expect(gzBackup.headers.get('content-disposition')).toMatch(/\.sql\.gz"/);
+  const restoredGz = await fetch(`${base}/connections/${dst.id}/restore?database=main&filename=backup.sql.gz`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/octet-stream' },
+    body: gzBackup.data,
+  });
+  expect(restoredGz.status).toBe(200);
+  const countAfterGz = await call('POST', `/connections/${dst.id}/query`, {
+    queryId: randomUUID(),
+    text: 'SELECT count(*) FROM books',
+  });
+  expect(countAfterGz.body.results[0].rows).toEqual([[2]]);
+
+  // 3. Backup as plain .sql and verify content.
+  const sqlBackup = await download('sql', true);
+  expect(sqlBackup.headers.get('content-type')).toContain('application/sql');
+  expect(sqlBackup.data.toString('utf8')).toContain('CREATE TABLE authors');
+
+  for (const id of [src.id, dst.id, ro.id]) {
+    expect((await call('DELETE', `/connections/${id}`)).status).toBe(204);
+  }
+});
+
+it('creates and alters tables/columns and converts/transfers databases across types', async () => {
+  const ddlFile = path.join(folder, 'ddl-src.sqlite');
+  const transferDstFile = path.join(folder, 'transfer-dst.sqlite');
+  new Database(ddlFile).close();
+  new Database(transferDstFile).close();
+
+  const src = (await call('POST', '/connections', { name: 'ddl-src', type: 'sqlite', filePath: ddlFile })).body as { id: string };
+  const dst = (await call('POST', '/connections', { name: 'transfer-dst', type: 'sqlite', filePath: transferDstFile })).body as { id: string };
+  const ro = (await call('POST', '/connections', { name: 'ddl-ro', type: 'sqlite', filePath: ddlFile, readOnly: true })).body as { id: string };
+
+  // Create table via DDL API.
+  const created = await call('POST', `/connections/${src.id}/objects`, {
+    database: 'main',
+    name: 'products',
+    columns: [
+      { name: 'id', type: 'INTEGER', nullable: false, primaryKey: true, autoIncrement: true },
+      { name: 'title', type: 'TEXT', nullable: false, unique: true },
+    ],
+  });
+  expect(created.status).toBe(201);
+
+  // Read-only connection refuses schema changes.
+  expect(
+    (await call('POST', `/connections/${ro.id}/columns`, {
+      ref: { database: 'main', name: 'products' },
+      action: { kind: 'add', column: { name: 'price', type: 'REAL', nullable: true } },
+    })).status,
+  ).toBe(403);
+
+  // Add, rename, and drop columns.
+  expect(
+    (await call('POST', `/connections/${src.id}/columns`, {
+      ref: { database: 'main', name: 'products' },
+      action: { kind: 'add', column: { name: 'cost', type: 'REAL', nullable: true, defaultValue: '0' } },
+    })).status,
+  ).toBe(200);
+  expect(
+    (await call('POST', `/connections/${src.id}/columns`, {
+      ref: { database: 'main', name: 'products' },
+      action: { kind: 'rename', from: 'cost', to: 'price' },
+    })).status,
+  ).toBe(200);
+  expect(
+    (await call('POST', `/connections/${src.id}/columns`, {
+      ref: { database: 'main', name: 'products' },
+      action: { kind: 'add', column: { name: 'temp_col', type: 'TEXT', nullable: true } },
+    })).status,
+  ).toBe(200);
+  expect(
+    (await call('POST', `/connections/${src.id}/columns`, {
+      ref: { database: 'main', name: 'products' },
+      action: { kind: 'drop', name: 'temp_col' },
+    })).status,
+  ).toBe(200);
+
+  const struct = await call('GET', `/connections/${src.id}/structure?database=main&name=products`);
+  expect(struct.body.columns.map((c: { name: string }) => c.name)).toEqual(['id', 'title', 'price']);
+
+  // Seed rows.
+  expect(
+    (await call('POST', `/connections/${src.id}/mutate`, {
+      ref: { database: 'main', name: 'products' },
+      changes: [
+        { kind: 'insert', values: { title: 'Widget', price: 9.99 } },
+        { kind: 'insert', values: { title: 'Gadget', price: 24.5 } },
+      ],
+    })).status,
+  ).toBe(200);
+
+  // Convert SQLite -> PostgreSQL (.sql), MySQL (.zip), MongoDB (.json), and Redis (.json).
+  const toPg = await fetch(`${base}/connections/${src.id}/convert`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ database: 'main', targetType: 'postgres', format: 'sql', includeSchema: true, includeData: true, dropExisting: true }),
+  });
+  expect(toPg.status).toBe(200);
+  const pgSql = await toPg.text();
+  expect(pgSql).toContain('CREATE TABLE "products"');
+  expect(pgSql).toContain('DOUBLE PRECISION');
+  expect(pgSql).toContain("'Widget'");
+
+  const toMongo = await fetch(`${base}/connections/${src.id}/convert`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ database: 'main', targetType: 'mongodb', format: 'json', includeSchema: true, includeData: true, dropExisting: false }),
+  });
+  expect(toMongo.status).toBe(200);
+  const mongoJson = (await toMongo.json()) as { engine: string; collections: { products: { documents: { title: string }[] } } };
+  expect(mongoJson.engine).toBe('mongodb');
+  expect(mongoJson.collections.products.documents.map((d) => d.title)).toEqual(['Widget', 'Gadget']);
+
+  const toRedis = await fetch(`${base}/connections/${src.id}/convert`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ database: 'main', targetType: 'redis', format: 'json', includeSchema: true, includeData: true, dropExisting: false }),
+  });
+  expect(toRedis.status).toBe(200);
+  const redisJson = (await toRedis.json()) as { engine: string; keys: { key: string; type: string }[] };
+  expect(redisJson.engine).toBe('redis');
+  expect(redisJson.keys.map((k) => k.key)).toEqual(['products:1', 'products:2']);
+
+  // Live transfer directly from source DB to target DB.
+  const transferred = await call('POST', '/transfer', {
+    sourceConnectionId: src.id,
+    sourceDatabase: 'main',
+    targetConnectionId: dst.id,
+    targetDatabase: 'main',
+    includeSchema: true,
+    includeData: true,
+    dropExisting: false,
+    continueOnError: false,
+  });
+  expect(transferred.status).toBe(200);
+  expect(transferred.body.tables).toEqual([{ name: 'products', records: 2 }]);
+  const dstRows = await call('POST', `/connections/${dst.id}/query`, {
+    queryId: randomUUID(),
+    text: 'SELECT title, price FROM products ORDER BY id',
+  });
+  expect(dstRows.body.results[0].rows).toEqual([
+    ['Widget', 9.99],
+    ['Gadget', 24.5],
+  ]);
+
+  // Drop table cleanly.
+  expect(
+    (await call('DELETE', `/connections/${src.id}/objects`, { ref: { database: 'main', name: 'products' }, kind: 'table' })).status,
+  ).toBe(204);
+  const afterDrop = await call('GET', `/connections/${src.id}/objects?database=main`);
+  expect(afterDrop.body.objects).toEqual([]);
+
+  for (const id of [src.id, dst.id, ro.id]) {
+    expect((await call('DELETE', `/connections/${id}`)).status).toBe(204);
+  }
+});

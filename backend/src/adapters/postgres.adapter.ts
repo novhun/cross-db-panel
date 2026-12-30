@@ -1,23 +1,33 @@
 import pg from 'pg';
 import Cursor from 'pg-cursor';
 import { hexCell, toCell } from '../utils/cells.js';
-import { conflict, describeError, notFound } from '../utils/errors.js';
+import { extractSqlScripts, unpackRestoreFile } from '../utils/backup.js';
+import { uriDatabase, withPostgresUriDatabase } from '../utils/connectionUri.js';
+import { badRequest, conflict, describeError, notFound } from '../utils/errors.js';
 import { buildChange, buildSelect, buildWhere, type SqlDialect } from '../utils/sql.js';
+import { buildCreateTableFromDraft, buildInsertStatements, formatColumnDraft, quoteIdent, sqlBackupHeader } from '../utils/sqlDump.js';
 import { splitSql } from '../utils/splitSql.js';
 import {
   CONNECT_TIMEOUT_MS,
   COUNT_TIMEOUT_MS,
   INTERNAL_TIMEOUT_MS,
+  type AlterColumnAction,
+  type BackupOptions,
+  type BackupPayload,
   type BrowseOptions,
   type BrowseResult,
   type ColumnInfo,
   type ConnectionConfig,
+  type CreateObjectInput,
   type ExecuteOptions,
   type ExecuteResult,
   type IDatabaseAdapter,
+  type ObjectKind,
   type ObjectList,
   type ObjectRef,
   type ObjectStructure,
+  type RestoreOptions,
+  type RestoreResult,
   type ResultSet,
   type RowChange,
   type TableColumns,
@@ -66,17 +76,28 @@ export class PostgresAdapter implements IDatabaseAdapter {
   private readonly defaultDatabase: string;
 
   constructor(private readonly config: ConnectionConfig) {
-    this.defaultDatabase = config.database || 'postgres';
+    this.defaultDatabase = config.database || (config.uri ? uriDatabase(config.uri) : '') || 'postgres';
   }
 
   private clientConfig(database: string): pg.ClientConfig {
-    const { host, port, username, password, ssl, sslVerify } = this.config;
+    const { host, port, username, password, ssl, sslVerify, uri } = this.config;
+    const targetDatabase = database || this.defaultDatabase;
+    if (uri) {
+      const hasSslInUri = /[?&](?:ssl|sslmode|sslcert|sslrootcert)=/i.test(uri);
+      return {
+        connectionString: withPostgresUriDatabase(uri, targetDatabase),
+        ...(ssl && !hasSslInUri && { ssl: { rejectUnauthorized: sslVerify } }),
+        connectionTimeoutMillis: CONNECT_TIMEOUT_MS,
+        application_name: 'cross-db',
+        types: typeParsers,
+      };
+    }
     return {
       host,
       port,
       user: username || undefined,
       password,
-      database: database || this.defaultDatabase,
+      database: targetDatabase,
       ssl: ssl ? { rejectUnauthorized: sslVerify } : false,
       connectionTimeoutMillis: CONNECT_TIMEOUT_MS,
       application_name: 'cross-db',
@@ -385,6 +406,360 @@ export class PostgresAdapter implements IDatabaseAdapter {
         });
       });
     });
+  }
+
+  async backup(options: BackupOptions): Promise<BackupPayload> {
+    if (!options.includeSchema && !options.includeData) {
+      throw badRequest('Select at least schema or data to export');
+    }
+    const database = options.database || this.defaultDatabase;
+    const relations = await this.rows<{ oid: number; schema: string; name: string; relkind: string }>(
+      database,
+      `SELECT c.oid::int AS oid, n.nspname AS schema, c.relname AS name, c.relkind::text AS relkind
+       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE c.relkind IN ('r', 'p', 'v', 'm')
+         AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
+       ORDER BY n.nspname, c.relname`,
+    );
+
+    const selected = options.objects && options.objects.length > 0 ? new Set(options.objects) : null;
+    const matchSelected = (rel: { schema: string; name: string }) =>
+      !selected || selected.has(`${rel.schema}.${rel.name}`) || (rel.schema === 'public' && selected.has(rel.name));
+
+    const tables = relations.filter((rel) => (rel.relkind === 'r' || rel.relkind === 'p') && matchSelected(rel));
+    const views = relations.filter((rel) => (rel.relkind === 'v' || rel.relkind === 'm') && matchSelected(rel));
+    const schemas = [...new Set([...tables, ...views].map((rel) => rel.schema))].filter((s) => s !== 'public');
+
+    const chunks: string[] = [sqlBackupHeader('postgres', database), 'SET standard_conforming_strings = on;', ''];
+    let totalRecords = 0;
+
+    if (options.includeSchema && schemas.length > 0) {
+      for (const schema of schemas) chunks.push(`CREATE SCHEMA IF NOT EXISTS ${quoteIdent(schema, 'postgres')};`);
+      chunks.push('');
+    }
+
+    if (options.dropExisting) {
+      for (const view of views) {
+        const kw = view.relkind === 'm' ? 'MATERIALIZED VIEW' : 'VIEW';
+        chunks.push(`DROP ${kw} IF EXISTS ${quoteIdent(view.schema, 'postgres')}.${quoteIdent(view.name, 'postgres')} CASCADE;`);
+      }
+      for (const table of [...tables].reverse()) {
+        chunks.push(`DROP TABLE IF EXISTS ${quoteIdent(table.schema, 'postgres')}.${quoteIdent(table.name, 'postgres')} CASCADE;`);
+      }
+      chunks.push('');
+    }
+
+    const fkStatements: string[] = [];
+    const indexStatements: string[] = [];
+    const sequenceSyncs: string[] = [];
+
+    if (options.includeSchema) {
+      // Emit sequences in active schemas so nextval(...) defaults resolve cleanly.
+      const seqSchemas = [...new Set(tables.map((t) => t.schema))];
+      if (seqSchemas.length > 0) {
+        const sequences = await this.rows<{ schema: string; name: string }>(
+          database,
+          `SELECT n.nspname AS schema, c.relname AS name
+           FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE c.relkind = 'S' AND n.nspname = ANY($1)
+           ORDER BY n.nspname, c.relname`,
+          [seqSchemas],
+        );
+        for (const seq of sequences) {
+          chunks.push(`CREATE SEQUENCE IF NOT EXISTS ${quoteIdent(seq.schema, 'postgres')}.${quoteIdent(seq.name, 'postgres')};`);
+        }
+        if (sequences.length > 0) chunks.push('');
+      }
+    }
+
+    const tableMeta = new Map<
+      number,
+      {
+        cols: { name: string; generated: boolean; identity: string; defaultExpr: string | null }[];
+      }
+    >();
+
+    for (const table of tables) {
+      const fqName = `${quoteIdent(table.schema, 'postgres')}.${quoteIdent(table.name, 'postgres')}`;
+      const cols = await this.rows<{
+        name: string;
+        type: string;
+        notnull: boolean;
+        identity: string;
+        generated: string;
+        default_expr: string | null;
+      }>(
+        database,
+        `SELECT a.attname AS name,
+                format_type(a.atttypid, a.atttypmod) AS type,
+                a.attnotnull AS notnull,
+                a.attidentity::text AS identity,
+                a.attgenerated::text AS generated,
+                pg_get_expr(d.adbin, d.adrelid) AS default_expr
+         FROM pg_attribute a
+         LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+         WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
+         ORDER BY a.attnum`,
+        [table.oid],
+      );
+      tableMeta.set(table.oid, {
+        cols: cols.map((col) => ({
+          name: col.name,
+          generated: col.generated !== '',
+          identity: col.identity,
+          defaultExpr: col.default_expr,
+        })),
+      });
+
+      if (options.includeSchema) {
+        const constraints = await this.rows<{ name: string; contype: string; def: string }>(
+          database,
+          `SELECT conname AS name, contype::text AS contype, pg_get_constraintdef(oid, true) AS def
+           FROM pg_constraint WHERE conrelid = $1 ORDER BY contype, conname`,
+          [table.oid],
+        );
+        const colDefs = cols.map((col) => {
+          let line = `  ${quoteIdent(col.name, 'postgres')} ${col.type}`;
+          if (col.identity === 'a') line += ' GENERATED ALWAYS AS IDENTITY';
+          else if (col.identity === 'd') line += ' GENERATED BY DEFAULT AS IDENTITY';
+          else if (col.generated === 's' && col.default_expr) line += ` GENERATED ALWAYS AS (${col.default_expr}) STORED`;
+          else if (col.default_expr) line += ` DEFAULT ${col.default_expr}`;
+          if (col.notnull && col.identity === '') line += ' NOT NULL';
+          return line;
+        });
+        for (const constraint of constraints) {
+          if (constraint.contype === 'f') {
+            fkStatements.push(`ALTER TABLE ${fqName} ADD CONSTRAINT ${quoteIdent(constraint.name, 'postgres')} ${constraint.def};`);
+          } else {
+            colDefs.push(`  CONSTRAINT ${quoteIdent(constraint.name, 'postgres')} ${constraint.def}`);
+          }
+        }
+        chunks.push(`CREATE TABLE ${fqName} (\n${colDefs.join(',\n')}\n);`, '');
+
+        const indexes = await this.rows<{ def: string }>(
+          database,
+          `SELECT pg_get_indexdef(i.indexrelid) AS def
+           FROM pg_index i
+           LEFT JOIN pg_constraint con ON con.conindid = i.indexrelid
+           WHERE i.indrelid = $1 AND con.oid IS NULL
+           ORDER BY i.indexrelid`,
+          [table.oid],
+        );
+        for (const index of indexes) indexStatements.push(`${index.def};`);
+      }
+
+      if (options.includeData) {
+        for (const col of cols) {
+          if (col.identity !== '' || (col.default_expr && /nextval\(/i.test(col.default_expr))) {
+            const relLiteral = `${table.schema}.${table.name}`.replace(/'/g, "''");
+            const colLiteral = col.name.replace(/'/g, "''");
+            const colIdent = quoteIdent(col.name, 'postgres');
+            sequenceSyncs.push(
+              `SELECT setval(pg_get_serial_sequence('${relLiteral}', '${colLiteral}'), COALESCE(MAX(${colIdent}), 1), MAX(${colIdent}) IS NOT NULL) FROM ${fqName};`,
+            );
+          }
+        }
+      }
+    }
+
+    if (options.includeData && tables.length > 0) {
+      const client = new Client(this.clientConfig(database));
+      await client.connect();
+      try {
+        for (const table of tables) {
+          const meta = tableMeta.get(table.oid);
+          const writable = (meta?.cols ?? []).filter((col) => !col.generated);
+          if (writable.length === 0) continue;
+          const fqName = `${quoteIdent(table.schema, 'postgres')}.${quoteIdent(table.name, 'postgres')}`;
+          const colNames = writable.map((col) => col.name);
+          const colExpr = colNames.map((name) => quoteIdent(name, 'postgres')).join(', ');
+          const hasAlwaysIdentity = writable.some((col) => col.identity === 'a');
+          const cursor = client.query(new Cursor(`SELECT ${colExpr} FROM ${fqName}`, [], { rowMode: 'array', types: typeParsers } as never));
+          try {
+            while (true) {
+              const rows = await new Promise<unknown[][]>((resolve, reject) =>
+                cursor.read(500, (error, batch) => (error ? reject(error) : resolve(batch as unknown[][]))),
+              );
+              if (rows.length === 0) break;
+              totalRecords += rows.length;
+              const converted = rows.map((row) => row.map(cellFromDriver));
+              chunks.push(...buildInsertStatements(fqName, colNames, converted, 'postgres', { overridingSystem: hasAlwaysIdentity }));
+            }
+          } finally {
+            await new Promise<void>((resolve) => cursor.close(() => resolve()));
+          }
+          chunks.push('');
+        }
+      } finally {
+        await client.end().catch(() => {});
+      }
+      if (sequenceSyncs.length > 0) chunks.push(...sequenceSyncs, '');
+    }
+
+    if (options.includeSchema) {
+      if (fkStatements.length > 0) chunks.push(...fkStatements, '');
+      if (indexStatements.length > 0) chunks.push(...indexStatements, '');
+      for (const view of views) {
+        const [row] = await this.rows<{ def: string }>(database, 'SELECT pg_get_viewdef($1, true) AS def', [view.oid]);
+        if (!row?.def) continue;
+        const fqName = `${quoteIdent(view.schema, 'postgres')}.${quoteIdent(view.name, 'postgres')}`;
+        const def = row.def.trim().replace(/;$/, '');
+        if (view.relkind === 'm') {
+          chunks.push(`CREATE MATERIALIZED VIEW ${fqName} AS\n${def};`, '');
+        } else {
+          chunks.push(`CREATE OR REPLACE VIEW ${fqName} AS\n${def};`, '');
+        }
+      }
+    }
+
+    const content = Buffer.from(chunks.join('\n'), 'utf8');
+    const manifest = Buffer.from(
+      JSON.stringify(
+        {
+          format: 'crossdata-backup',
+          version: 1,
+          engine: 'postgres',
+          database,
+          createdAt: new Date().toISOString(),
+          objects: tables.length + views.length,
+          records: totalRecords,
+          files: [`${database}.sql`],
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+    return {
+      kind: 'sql',
+      baseName: database,
+      content,
+      zipEntries: [
+        { name: 'manifest.json', content: manifest },
+        { name: `${database}.sql`, content },
+      ],
+      stats: { objects: tables.length + views.length, records: totalRecords },
+    };
+  }
+
+  async restore(options: RestoreOptions): Promise<RestoreResult> {
+    if (this.config.readOnly) throw badRequest('Cannot restore into a read-only connection');
+    const started = Date.now();
+    const database = options.database || this.defaultDatabase;
+    const entries = unpackRestoreFile(options.filename, options.data);
+    const scripts = extractSqlScripts(entries);
+    const client = new Client(this.clientConfig(database));
+    const warnings: string[] = [];
+    let executedStatements = 0;
+    let insertedRecords = 0;
+    let restoredObjects = 0;
+
+    await client.connect();
+    try {
+      for (const script of scripts) {
+        for (const statement of splitSql(script, 'postgres')) {
+          try {
+            const result = await client.query(statement);
+            executedStatements++;
+            if (result.command === 'INSERT' && result.rowCount) insertedRecords += result.rowCount;
+            if (/^CREATE\s+(?:OR\s+REPLACE\s+)?(?:TABLE|VIEW|MATERIALIZED\s+VIEW)\b/i.test(statement)) restoredObjects++;
+          } catch (error) {
+            if (!options.continueOnError) throw error;
+            if (warnings.length < 100) warnings.push(describeError(error).message);
+            if (client.getTransactionStatus() === 'E') {
+              await client.query('ROLLBACK').catch(() => {});
+            }
+          }
+        }
+      }
+      if (client.getTransactionStatus() !== 'I') {
+        await client.query('COMMIT').catch(async () => {
+          await client.query('ROLLBACK').catch(() => {});
+        });
+      }
+    } catch (error) {
+      if (client.getTransactionStatus() !== 'I') await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      await client.end().catch(() => {});
+    }
+
+    return {
+      restoredObjects,
+      executedStatements,
+      insertedRecords,
+      warnings,
+      durationMs: Date.now() - started,
+    };
+  }
+
+  async createDatabase(name: string): Promise<void> {
+    await this.pool('').query(`CREATE DATABASE ${quoteIdent(name, 'postgres')}`);
+  }
+
+  async dropDatabase(name: string): Promise<void> {
+    const existing = this.pools.get(name);
+    if (existing) {
+      this.pools.delete(name);
+      await existing.end().catch(() => {});
+    }
+    await this.pool('').query(`DROP DATABASE ${quoteIdent(name, 'postgres')}`);
+  }
+
+  async createObject(input: CreateObjectInput): Promise<void> {
+    const schema = input.schema?.trim() || 'public';
+    if (schema !== 'public') {
+      await this.pool(input.database).query(`CREATE SCHEMA IF NOT EXISTS ${quoteIdent(schema, 'postgres')}`);
+    }
+    const tableExpr = `${quoteIdent(schema, 'postgres')}.${quoteIdent(input.name, 'postgres')}`;
+    const sql = buildCreateTableFromDraft(tableExpr, input.columns ?? [], 'postgres');
+    await this.pool(input.database).query(sql);
+  }
+
+  async dropObject(ref: ObjectRef, kind?: ObjectKind): Promise<void> {
+    const kw = kind === 'view' ? 'VIEW' : 'TABLE';
+    await this.pool(ref.database).query(`DROP ${kw} IF EXISTS ${this.tableName(ref)}`);
+  }
+
+  async alterColumn(ref: ObjectRef, action: AlterColumnAction): Promise<void> {
+    const table = this.tableName(ref);
+    const pool = this.pool(ref.database);
+    switch (action.kind) {
+      case 'add': {
+        const def = formatColumnDraft(action.column, 'postgres');
+        await pool.query(`ALTER TABLE ${table} ADD COLUMN ${def}`);
+        return;
+      }
+      case 'rename': {
+        await pool.query(
+          `ALTER TABLE ${table} RENAME COLUMN ${quoteIdent(action.from, 'postgres')} TO ${quoteIdent(action.to, 'postgres')}`,
+        );
+        return;
+      }
+      case 'drop': {
+        await pool.query(`ALTER TABLE ${table} DROP COLUMN ${quoteIdent(action.name, 'postgres')}`);
+        return;
+      }
+      case 'modify': {
+        let colName = action.name;
+        const nextName = action.column.name.trim();
+        if (nextName && nextName !== colName) {
+          await pool.query(
+            `ALTER TABLE ${table} RENAME COLUMN ${quoteIdent(colName, 'postgres')} TO ${quoteIdent(nextName, 'postgres')}`,
+          );
+          colName = nextName;
+        }
+        const ident = quoteIdent(colName, 'postgres');
+        const type = action.column.type.trim();
+        const clauses: string[] = [];
+        if (type) clauses.push(`ALTER COLUMN ${ident} TYPE ${type} USING ${ident}::${type}`);
+        clauses.push(`ALTER COLUMN ${ident} ${action.column.nullable ? 'DROP NOT NULL' : 'SET NOT NULL'}`);
+        const def = action.column.defaultValue?.trim();
+        clauses.push(def ? `ALTER COLUMN ${ident} SET DEFAULT ${def}` : `ALTER COLUMN ${ident} DROP DEFAULT`);
+        await pool.query(`ALTER TABLE ${table} ${clauses.join(', ')}`);
+        return;
+      }
+    }
   }
 
   async close(): Promise<void> {

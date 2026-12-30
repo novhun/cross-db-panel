@@ -1,10 +1,10 @@
 /**
- * Splits a PostgreSQL or SQLite script into statements. It understands
- * strings, quoted identifiers, comments, dollar quoting, and the bodies of
- * SQLite triggers and PostgreSQL `BEGIN ATOMIC` functions, which contain
- * semicolons of their own.
+ * Splits a PostgreSQL, MySQL, or SQLite script into statements. It understands
+ * strings, quoted identifiers, comments, dollar quoting, MySQL DELIMITER
+ * directives, and the bodies of SQLite triggers and PostgreSQL `BEGIN ATOMIC`
+ * functions, which contain semicolons of their own.
  */
-export function splitSql(script: string, dialect: 'postgres' | 'sqlite'): string[] {
+export function splitSql(script: string, dialect: 'postgres' | 'mysql' | 'sqlite'): string[] {
   const statements: string[] = [];
   let start = 0;
   let hasContent = false;
@@ -12,9 +12,13 @@ export function splitSql(script: string, dialect: 'postgres' | 'sqlite'): string
   let previousWord = '';
   let bodyDepth = 0;
   let position = 0;
+  let delimiter = ';';
 
   const finish = (end: number) => {
-    if (hasContent) statements.push(script.slice(start, end).trim());
+    if (hasContent) {
+      const text = script.slice(start, end).trim();
+      if (text) statements.push(text);
+    }
     hasContent = false;
     words = [];
     previousWord = '';
@@ -72,26 +76,41 @@ export function splitSql(script: string, dialect: 'postgres' | 'sqlite'): string
     const char = script[position]!;
     if (/\s/.test(char)) {
       position++;
-    } else if (script.startsWith('--', position)) {
+    } else if (
+      !hasContent &&
+      dialect === 'mysql' &&
+      /^DELIMITER\s+(\S+)/i.test(script.slice(position, position + 64))
+    ) {
+      const match = /^DELIMITER\s+(\S+)/i.exec(script.slice(position, position + 64))!;
+      delimiter = match[1]!;
+      const end = script.indexOf('\n', position);
+      position = end === -1 ? script.length : end + 1;
+      start = position;
+    } else if (script.startsWith('--', position) || (dialect === 'mysql' && char === '#')) {
       const end = script.indexOf('\n', position);
       position = end === -1 ? script.length : end + 1;
     } else if (script.startsWith('/*', position)) {
+      // MySQL conditional comments (/*!40101 ... */) are executable statements.
+      if (dialect === 'mysql' && script[position + 2] === '!') {
+        hasContent = true;
+      }
       skipBlockComment();
-    } else if (char === ';') {
+    } else if (script.startsWith(delimiter, position)) {
       if (bodyDepth === 0) {
         finish(position);
-        start = position + 1;
+        start = position + delimiter.length;
       }
-      position++;
+      position += delimiter.length;
     } else {
       hasContent = true;
-      if (char === "'" || char === '"' || (dialect === 'sqlite' && char === '`')) {
+      if (char === "'" || char === '"' || ((dialect === 'sqlite' || dialect === 'mysql') && char === '`')) {
         const previous = script[position - 1] ?? '';
         const isEscapeString =
-          dialect === 'postgres' &&
-          char === "'" &&
-          /[eE]/.test(previous) &&
-          !/[\w$]/.test(script[position - 2] ?? '');
+          (dialect === 'mysql' && (char === "'" || char === '"')) ||
+          (dialect === 'postgres' &&
+            char === "'" &&
+            /[eE]/.test(previous) &&
+            !/[\w$]/.test(script[position - 2] ?? ''));
         skipQuoted(char, isEscapeString);
       } else if (dialect === 'sqlite' && char === '[') {
         const end = script.indexOf(']', position);

@@ -1,8 +1,11 @@
 import {
+  Archive,
+  ArrowLeftRight,
   ChevronRight,
   CircleAlert,
   Database,
   Eye,
+  FolderPlus,
   FolderTree,
   KeyRound,
   Lock,
@@ -64,7 +67,7 @@ const Note = ({ depth, children }: { depth: number; children: ReactNode }) => (
 
 function ObjectRows({ connection, database, objects, depth }: { connection: Connection; database: string; objects: DbObject[]; depth: number }) {
   const activeTabId = useApp((state) => state.activeTabId);
-  const openTable = useApp((state) => state.openTable);
+  const { openTable, dropObject } = useApp.getState();
   return objects.map((object) => {
     const Icon = OBJECT_ICONS[object.kind];
     const ref = { database, name: object.name, ...(object.schema !== undefined && { schema: object.schema }) };
@@ -78,6 +81,11 @@ function ObjectRows({ connection, database, objects, depth }: { connection: Conn
         active={activeTabId === tabId}
         detail={object.detail}
         onClick={() => openTable(connection.id, ref, object.kind)}
+        actions={
+          !connection.readOnly ? (
+            <IconButton icon={Trash2} label={`Drop ${object.kind} ${object.name}`} onClick={() => void dropObject(connection, ref, object.kind)} />
+          ) : undefined
+        }
       />
     );
   });
@@ -88,8 +96,10 @@ function DatabaseNode({ connection, database, filter }: { connection: Connection
   const open = useApp((state) => state.expanded[key] ?? false);
   const loaded = useApp((state) => state.objects[key]);
   const expanded = useApp((state) => state.expanded);
-  const { toggle, loadObjects, openQuery } = useApp.getState();
+  const { toggle, loadObjects, openQuery, dropDatabase, set } = useApp.getState();
   const isRedis = connection.type === 'redis';
+  const canDropDb = !connection.readOnly && (connection.type === 'postgres' || connection.type === 'mysql' || connection.type === 'mongodb');
+  const createLabel = connection.type === 'mongodb' ? 'Create collection' : isRedis ? 'Create key' : 'Create table';
   const [search, setSearch] = useState(loaded?.search ?? '');
   const searchTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
 
@@ -112,7 +122,24 @@ function DatabaseNode({ connection, database, filter }: { connection: Connection
         onClick={() => toggle(key)}
         actions={
           <>
+            {!connection.readOnly && (
+              <IconButton
+                icon={Plus}
+                label={createLabel}
+                onClick={() => set({ createObjectDialog: { connection, database } })}
+              />
+            )}
             <IconButton icon={SquareTerminal} label={`New query on ${database}`} onClick={() => openQuery(connection.id, database)} />
+            <IconButton
+              icon={ArrowLeftRight}
+              label={`Convert / transfer ${isRedis ? `db${database}` : database}`}
+              onClick={() => set({ transferDialog: { connection, database, mode: 'transfer' } })}
+            />
+            <IconButton
+              icon={Archive}
+              label={`Backup / restore ${isRedis ? `db${database}` : database}`}
+              onClick={() => set({ backupDialog: { connection, database, mode: 'backup' } })}
+            />
             <IconButton
               icon={RefreshCw}
               label="Refresh"
@@ -122,6 +149,9 @@ function DatabaseNode({ connection, database, filter }: { connection: Connection
                 void loadObjects(connection.id, database);
               }}
             />
+            {canDropDb && (
+              <IconButton icon={Trash2} label={`Drop database ${database}`} onClick={() => void dropDatabase(connection, database)} />
+            )}
           </>
         }
       />
@@ -215,6 +245,9 @@ function ConnectionNode({ connection, filter }: { connection: Connection; filter
         }}
         actions={
           <>
+            {status?.state === 'connected' && !connection.readOnly && (connection.type === 'postgres' || connection.type === 'mysql' || connection.type === 'mongodb') && (
+              <IconButton icon={FolderPlus} label="Create database" onClick={() => set({ createDbDialog: connection })} />
+            )}
             <IconButton icon={SquareTerminal} label="New query" onClick={() => openQuery(id)} />
             {status?.state === 'connected' && <IconButton icon={Unplug} label="Disconnect" onClick={() => void disconnect(id)} />}
             <IconButton icon={Pencil} label="Edit connection" onClick={() => set({ editing: connection })} />
@@ -241,16 +274,8 @@ export function Sidebar() {
   const [filter, setFilter] = useState('');
   return (
     <nav aria-label="Connections" className="flex h-full flex-col bg-panel">
-      <div className="flex h-9 shrink-0 items-center gap-2 border-b border-line px-2.5">
-        <img src="/icon.svg" alt="" className="size-5 shrink-0 rounded-[4px]" />
-        <span className="truncate text-[13.5px] font-semibold tracking-tight text-ink">
-          Cross<span className="text-accent">Data</span>
-        </span>
-        <span className="flex-1" />
-        <IconButton icon={Plus} label="New connection" onClick={() => set({ editing: 'new' })} />
-      </div>
-      <div className="shrink-0 border-b border-line p-2">
-        <div className="relative">
+      <div className="flex h-9 shrink-0 items-center gap-1 border-b border-line px-2">
+        <div className="relative flex-1">
           <Search size={13} className="pointer-events-none absolute top-[7px] left-2 text-faint" />
           <Input
             type="search"
@@ -261,6 +286,7 @@ export function Sidebar() {
             className="w-full pl-7"
           />
         </div>
+        <IconButton icon={Plus} label="New connection" onClick={() => set({ editing: 'new' })} />
       </div>
       <div className="flex-1 overflow-y-auto py-1">
         {connections?.map((connection) => (

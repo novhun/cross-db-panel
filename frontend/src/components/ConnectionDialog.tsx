@@ -19,6 +19,28 @@ const emptyForm = (type: DbType): ConnectionInput => ({
   readOnly: false,
 });
 
+function detectTypeFromUri(value: string): DbType | null {
+  const trimmed = value.trim();
+  if (/^postgres(?:ql)?:\/\//i.test(trimmed)) return 'postgres';
+  if (/^(?:mysql2?|mariadb):\/\//i.test(trimmed)) return 'mysql';
+  if (/^mongodb(?:\+srv)?:\/\//i.test(trimmed)) return 'mongodb';
+  if (/^rediss?:\/\//i.test(trimmed)) return 'redis';
+  if (/^(?:sqlite|file):\/\//i.test(trimmed)) return 'sqlite';
+  return null;
+}
+
+function uriFallbackName(value?: string): string {
+  if (!value) return '';
+  try {
+    const parsed = new URL(value.trim());
+    if (parsed.hostname) return parsed.hostname;
+    const base = parsed.pathname.split('/').filter(Boolean).at(-1);
+    return base ?? '';
+  } catch {
+    return '';
+  }
+}
+
 function formFrom(connection: Connection): ConnectionInput {
   const { id: _id, hasPassword: _password, hasUri: _uri, ...form } = connection;
   return form;
@@ -63,10 +85,19 @@ export function ConnectionDialog({ connection }: { connection: Connection | null
 
   /** Leaving `password` or `uri` out tells the server to keep the saved one. */
   const input = (): ConnectionInput => {
-    const values: ConnectionInput = { ...form, name: form.name.trim() || form.database || form.host || ENGINES[form.type].label };
-    if (form.type === 'mongodb' && useUri) {
+    const values: ConnectionInput = {
+      ...form,
+      name: form.name.trim() || form.database || form.host || uriFallbackName(form.uri) || ENGINES[form.type].label,
+    };
+    if (useUri) {
       values.host = '';
       values.port = 0;
+      values.username = '';
+      values.password = '';
+      values.filePath = '';
+      values.authSource = '';
+      values.ssl = false;
+      values.sslVerify = true;
     } else {
       values.uri = '';
     }
@@ -102,7 +133,7 @@ export function ConnectionDialog({ connection }: { connection: Connection | null
   };
 
   const isFile = form.type === 'sqlite';
-  const isUri = form.type === 'mongodb' && useUri;
+  const isUri = useUri;
   const savedHint = 'Saved. Leave empty to keep it.';
 
   return (
@@ -118,7 +149,7 @@ export function ConnectionDialog({ connection }: { connection: Connection | null
                   role="radio"
                   aria-checked={form.type === type}
                   onClick={() => {
-                    setForm({ ...emptyForm(type), name: form.name });
+                    setForm({ ...emptyForm(type), name: form.name, ...(useUri && form.uri ? { uri: form.uri } : {}) });
                     setOutcome(null);
                   }}
                   className={`flex flex-col items-center gap-2 rounded border px-1 py-3 text-[12px] ${form.type === type ? 'border-accent bg-raised' : 'border-line hover:bg-hover'}`}
@@ -134,23 +165,45 @@ export function ConnectionDialog({ connection }: { connection: Connection | null
             <Input {...text('name')} maxLength={100} placeholder="Shown in the sidebar" autoFocus />
           </Field>
 
-          {isFile && (
-            <Field label="Database file" hint="Full path on the computer that runs the CrossData server.">
-              <Input {...text('filePath')} required placeholder="/Users/me/data/app.sqlite" className="font-mono" />
+          <Check
+            label="Use a connection string"
+            checked={useUri}
+            onChange={(checked) => {
+              setUseUri(checked);
+              setOutcome(null);
+              if (!checked && !isFile) {
+                change({ host: form.host || 'localhost', port: form.port || ENGINES[form.type].port });
+              }
+            }}
+          />
+
+          {isUri && (
+            <Field
+              label="Connection string"
+              hint={connection?.hasUri ? savedHint : 'Stored encrypted, because it can hold a password. Include TLS parameters in the URI if needed.'}
+            >
+              <Input
+                value={form.uri ?? ''}
+                onChange={(event) => {
+                  const next = event.target.value;
+                  const detected = !connection ? detectTypeFromUri(next) : null;
+                  if (detected && detected !== form.type) {
+                    setForm({ ...emptyForm(detected), name: form.name, uri: next || undefined });
+                    setOutcome(null);
+                  } else {
+                    change({ uri: next || undefined });
+                  }
+                }}
+                required={!connection?.hasUri}
+                placeholder={ENGINES[form.type].uriPlaceholder}
+                className="font-mono"
+              />
             </Field>
           )}
 
-          {form.type === 'mongodb' && <Check label="Use a connection string" checked={useUri} onChange={(checked) => { setUseUri(checked); setOutcome(null); if (!checked) change({ host: form.host || 'localhost', port: form.port || 27017 }); }} />}
-
-          {isUri && (
-            <Field label="Connection string" hint={connection?.hasUri ? savedHint : 'Stored encrypted, because it can hold a password.'}>
-              <Input
-                value={form.uri ?? ''}
-                onChange={(event) => change({ uri: event.target.value || undefined })}
-                required={!connection?.hasUri}
-                placeholder="mongodb+srv://user:password@cluster.example.net"
-                className="font-mono"
-              />
+          {isFile && !isUri && (
+            <Field label="Database file" hint="Full path on the computer that runs the CrossData server.">
+              <Input {...text('filePath')} required placeholder="/Users/me/data/app.sqlite" className="font-mono" />
             </Field>
           )}
 
@@ -186,7 +239,10 @@ export function ConnectionDialog({ connection }: { connection: Connection | null
           {!isFile && (
             <div className="grid grid-cols-2 gap-3">
               <Field label={form.type === 'redis' ? 'Database number' : 'Default database'}>
-                <Input {...text('database')} placeholder={form.type === 'postgres' ? 'postgres' : form.type === 'redis' ? '0' : 'Optional'} />
+                <Input
+                  {...text('database')}
+                  placeholder={isUri ? 'From connection string' : form.type === 'postgres' ? 'postgres' : form.type === 'redis' ? '0' : 'Optional'}
+                />
               </Field>
               {form.type === 'mongodb' && !isUri && (
                 <Field label="Authentication database">

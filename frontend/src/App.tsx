@@ -1,9 +1,13 @@
 import { Moon, Plus, SquareTerminal, Sun, Table2, X } from 'lucide-react';
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { BackupRestoreDialog } from './components/BackupRestoreDialog';
 import { ConnectionDialog } from './components/ConnectionDialog';
+import { MenuBar } from './components/MenuBar';
 import { ConfirmDialog, Toasts } from './components/Overlays';
+import { CreateDatabaseDialog, CreateObjectDialog } from './components/SchemaDialogs';
 import { Sidebar } from './components/Sidebar';
 import { TableTab } from './components/TableTab';
+import { TransferDialog } from './components/TransferDialog';
 import { Button, EmptyState, EngineBadge, IconButton, Spinner, useDrag } from './components/ui';
 import { useApp } from './store/app.store';
 
@@ -15,8 +19,9 @@ function TabBar() {
   const activeTabId = useApp((state) => state.activeTabId);
   const dirtyTabs = useApp((state) => state.dirtyTabs);
   const connections = useApp((state) => state.connections);
-  const { set, closeTab, openQuery } = useApp.getState();
+  const { set, closeTab, closeAllTables, closeAllTabs, openQuery } = useApp.getState();
   const activeTab = tabs.find((tab) => tab.id === activeTabId);
+  const hasTableTabs = tabs.some((tab) => tab.kind === 'table');
   const bar = useRef<HTMLDivElement>(null);
   useEffect(() => {
     bar.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
@@ -24,8 +29,8 @@ function TabBar() {
 
   if (tabs.length === 0) return null;
   return (
-    <div className="flex h-9 shrink-0 border-b border-line bg-panel">
-      <div ref={bar} role="tablist" aria-label="Open tabs" className="flex min-w-0 overflow-x-auto [scrollbar-width:none]">
+    <div className="flex h-9 shrink-0 items-center border-b border-line bg-panel">
+      <div ref={bar} role="tablist" aria-label="Open tabs" className="flex h-full min-w-0 overflow-x-auto [scrollbar-width:none]">
         {tabs.map((tab) => {
           const connection = connections?.find((candidate) => candidate.id === tab.connectionId);
           const isActive = tab.id === activeTabId;
@@ -58,10 +63,33 @@ function TabBar() {
         <IconButton
           icon={Plus}
           label="New query"
-          className="m-1.5"
+          className="mx-1.5"
           onClick={() => openQuery(activeTab.connectionId, activeTab.kind === 'query' ? activeTab.database : activeTab.ref.database)}
         />
       )}
+      <span className="flex-1" />
+      <div className="flex shrink-0 items-center gap-1 border-l border-line px-1.5">
+        {hasTableTabs && (
+          <button
+            type="button"
+            title="Close all open table tabs"
+            onClick={() => void closeAllTables()}
+            className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11.5px] whitespace-nowrap text-soft hover:bg-hover hover:text-ink"
+          >
+            <Table2 size={12} className="text-faint" />
+            Close tables
+          </button>
+        )}
+        <button
+          type="button"
+          title="Close all open tabs"
+          onClick={() => void closeAllTabs()}
+          className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11.5px] whitespace-nowrap text-soft hover:bg-hover hover:text-ink"
+        >
+          <X size={12} className="text-faint" />
+          Close all
+        </button>
+      </div>
     </div>
   );
 }
@@ -131,6 +159,10 @@ export function App() {
   const theme = useApp((state) => state.theme);
   const sidebarWidth = useApp((state) => state.sidebarWidth);
   const editing = useApp((state) => state.editing);
+  const backupDialog = useApp((state) => state.backupDialog);
+  const createDbDialog = useApp((state) => state.createDbDialog);
+  const createObjectDialog = useApp((state) => state.createObjectDialog);
+  const transferDialog = useApp((state) => state.transferDialog);
   const connections = useApp((state) => state.connections);
   const hasTabs = useApp((state) => state.tabs.length > 0);
   const hasUnsaved = useApp((state) => Object.values(state.dirtyTabs).some(Boolean));
@@ -150,6 +182,7 @@ export function App() {
 
   return (
     <div className="flex h-full flex-col">
+      <MenuBar />
       <div className="flex min-h-0 flex-1">
         <div style={{ width: sidebarWidth }} className="relative shrink-0 border-r border-line">
           <Sidebar />
@@ -176,6 +209,10 @@ export function App() {
       </div>
       <StatusBar />
       {editing && <ConnectionDialog connection={editing === 'new' ? null : editing} />}
+      {backupDialog && <BackupRestoreDialog target={backupDialog} />}
+      {createDbDialog && <CreateDatabaseDialog connection={createDbDialog} />}
+      {createObjectDialog && <CreateObjectDialog target={createObjectDialog} />}
+      {transferDialog && <TransferDialog target={transferDialog} />}
       <ConfirmDialog />
       <Toasts />
     </div>

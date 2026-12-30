@@ -52,6 +52,14 @@ interface AppState {
   confirmation: Confirmation | null;
   /** The connection being edited, `'new'`, or null when the dialog is closed. */
   editing: Connection | 'new' | null;
+  /** Active database backup/restore modal target, or null when closed. */
+  backupDialog: { connection: Connection; database: string; mode: 'backup' | 'restore' } | null;
+  /** Create database modal target. */
+  createDbDialog: Connection | null;
+  /** Create table/collection/key modal target. */
+  createObjectDialog: { connection: Connection; database: string } | null;
+  /** Cross-database convert & transfer modal target. */
+  transferDialog: { connection: Connection; database: string; mode: 'transfer' | 'convert' } | null;
 
   set(values: Partial<AppState>): void;
   toggle(key: string, open?: boolean): void;
@@ -67,12 +75,18 @@ interface AppState {
   forget(id: string): void;
   loadObjects(id: string, database: string, search?: string): Promise<void>;
   loadColumns(id: string, database: string): Promise<void>;
+  refreshDatabases(id: string): Promise<void>;
+  dropDatabase(connection: Connection, database: string): Promise<void>;
+  dropObject(connection: Connection, ref: ObjectRef, kind: DbObject['kind']): Promise<void>;
 
   openQuery(connectionId: string, database?: string, text?: string): void;
   openTable(connectionId: string, ref: ObjectRef, objectKind: DbObject['kind']): void;
   updateQueryTab(id: string, values: { text?: string; database?: string }): void;
   setDirty(id: string, dirty: boolean): void;
   closeTab(id: string): Promise<void>;
+  closeOtherTabs(id: string): Promise<void>;
+  closeAllTables(): Promise<void>;
+  closeAllTabs(): Promise<void>;
 }
 
 const without = <T>(record: Record<string, T>, drop: (key: string) => boolean): Record<string, T> =>
@@ -102,6 +116,10 @@ export const useApp = create<AppState>()(
       toasts: [],
       confirmation: null,
       editing: null,
+      backupDialog: null,
+      createDbDialog: null,
+      createObjectDialog: null,
+      transferDialog: null,
 
       set,
       toggle: (key, open) => set((state) => ({ expanded: { ...state.expanded, [key]: open ?? !state.expanded[key] } })),
@@ -207,6 +225,77 @@ export const useApp = create<AppState>()(
         if (columns) set((state) => ({ columns: { ...state.columns, [key]: columns } }));
       },
 
+      async refreshDatabases(id) {
+        try {
+          const databases = await api.listDatabases(id);
+          set((state) => ({ databases: { ...state.databases, [id]: databases } }));
+        } catch (error) {
+          get().toast(errorMessage(error), 'error');
+        }
+      },
+
+      async dropDatabase(connection, database) {
+        const confirmed = await get().confirm({
+          title: `Drop database “${database}”?`,
+          message: `This permanently deletes the entire “${database}” database on ${connection.name}. This cannot be undone.`,
+          confirmLabel: 'Drop database',
+        });
+        if (!confirmed) return;
+        try {
+          await api.dropDatabase(connection.id, database);
+          const prefix = databaseKey(connection.id, database);
+          set((state) => {
+            const tabs = state.tabs.filter(
+              (tab) =>
+                !(
+                  tab.connectionId === connection.id &&
+                  ((tab.kind === 'table' && tab.ref.database === database) || (tab.kind === 'query' && tab.database === database))
+                ),
+            );
+            const activeTabId = tabs.some((tab) => tab.id === state.activeTabId) ? state.activeTabId : (tabs[0]?.id ?? null);
+            return {
+              tabs,
+              activeTabId,
+              objects: without(state.objects, (k) => k === prefix),
+              columns: without(state.columns, (k) => k === prefix),
+            };
+          });
+          await get().refreshDatabases(connection.id);
+          get().toast(`Dropped database “${database}”`);
+        } catch (error) {
+          get().toast(errorMessage(error), 'error');
+        }
+      },
+
+      async dropObject(connection, ref, kind) {
+        const label = ref.schema ? `${ref.schema}.${ref.name}` : ref.name;
+        const confirmed = await get().confirm({
+          title: `Drop ${kind} “${label}”?`,
+          message: `This permanently deletes ${kind} “${label}” from ${ref.database}. This cannot be undone.`,
+          confirmLabel: `Drop ${kind}`,
+        });
+        if (!confirmed) return;
+        try {
+          await api.dropObject(connection.id, ref, kind);
+          const tabId = JSON.stringify([connection.id, ref.database, ref.schema ?? '', ref.name]);
+          const dbKey = databaseKey(connection.id, ref.database);
+          set((state) => {
+            const tabs = state.tabs.filter((tab) => tab.id !== tabId);
+            const activeTabId = state.activeTabId === tabId ? (tabs[0]?.id ?? null) : state.activeTabId;
+            return {
+              tabs,
+              activeTabId,
+              columns: without(state.columns, (k) => k === dbKey),
+              dirtyTabs: without(state.dirtyTabs, (k) => k === tabId),
+            };
+          });
+          await get().loadObjects(connection.id, ref.database);
+          get().toast(`Dropped ${kind} “${label}”`);
+        } catch (error) {
+          get().toast(errorMessage(error), 'error');
+        }
+      },
+
       openQuery(connectionId, database, text = '') {
         const connection = get().connections?.find((candidate) => candidate.id === connectionId);
         const numbers = get().tabs.map((tab) => Number(/^Query (\d+)$/.exec(tab.title)?.[1] ?? 0));
@@ -253,6 +342,64 @@ export const useApp = create<AppState>()(
           const activeTabId = state.activeTabId === id ? (tabs[Math.min(index, tabs.length - 1)]?.id ?? null) : state.activeTabId;
           return { tabs, activeTabId, dirtyTabs: without(state.dirtyTabs, (key) => key === id) };
         });
+      },
+
+      async closeOtherTabs(keepId) {
+        const closing = get().tabs.filter((tab) => tab.id !== keepId);
+        if (closing.length === 0) return;
+        const dirtyCount = closing.filter((tab) => get().dirtyTabs[tab.id]).length;
+        if (dirtyCount > 0) {
+          const confirmed = await get().confirm({
+            title: 'Discard unsaved edits?',
+            message: `${dirtyCount} ${dirtyCount === 1 ? 'tab has' : 'tabs have'} unsaved changes that will be discarded.`,
+            confirmLabel: 'Discard and close',
+          });
+          if (!confirmed) return;
+        }
+        const closingIds = new Set(closing.map((tab) => tab.id));
+        set((state) => ({
+          tabs: state.tabs.filter((tab) => tab.id === keepId),
+          activeTabId: keepId,
+          dirtyTabs: without(state.dirtyTabs, (key) => closingIds.has(key)),
+        }));
+      },
+
+      async closeAllTables() {
+        const closing = get().tabs.filter((tab) => tab.kind === 'table');
+        if (closing.length === 0) return;
+        const dirtyCount = closing.filter((tab) => get().dirtyTabs[tab.id]).length;
+        if (dirtyCount > 0) {
+          const confirmed = await get().confirm({
+            title: 'Discard unsaved edits?',
+            message: `${dirtyCount} ${dirtyCount === 1 ? 'table tab has' : 'table tabs have'} unsaved changes that will be discarded.`,
+            confirmLabel: 'Discard and close',
+          });
+          if (!confirmed) return;
+        }
+        const closingIds = new Set(closing.map((tab) => tab.id));
+        set((state) => {
+          const tabs = state.tabs.filter((tab) => tab.kind !== 'table');
+          const activeTabId = state.activeTabId && !closingIds.has(state.activeTabId) ? state.activeTabId : (tabs[0]?.id ?? null);
+          return {
+            tabs,
+            activeTabId,
+            dirtyTabs: without(state.dirtyTabs, (key) => closingIds.has(key)),
+          };
+        });
+      },
+
+      async closeAllTabs() {
+        if (get().tabs.length === 0) return;
+        const dirtyCount = get().tabs.filter((tab) => get().dirtyTabs[tab.id]).length;
+        if (dirtyCount > 0) {
+          const confirmed = await get().confirm({
+            title: 'Discard unsaved edits?',
+            message: `${dirtyCount} ${dirtyCount === 1 ? 'tab has' : 'tabs have'} unsaved changes that will be discarded.`,
+            confirmLabel: 'Discard and close all',
+          });
+          if (!confirmed) return;
+        }
+        set({ tabs: [], activeTabId: null, dirtyTabs: {} });
       },
     }),
     {

@@ -3,22 +3,40 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { toCell } from '../utils/cells.js';
+import { extractSqlScripts, unpackRestoreFile } from '../utils/backup.js';
+import { sqliteFilePathFromUri } from '../utils/connectionUri.js';
 import { badRequest, conflict, describeError, notFound } from '../utils/errors.js';
 import { buildChange, buildSelect, buildWhere, isIntegerText, type SqlDialect } from '../utils/sql.js';
+import {
+  buildCreateTableFromDraft,
+  buildInsertStatements,
+  formatColumnDraft,
+  quoteIdent,
+  sortTablesByDependencies,
+  sqlBackupHeader,
+  sqlLiteral,
+} from '../utils/sqlDump.js';
 import { splitSql } from '../utils/splitSql.js';
 import {
   COUNT_TIMEOUT_MS,
   INTERNAL_TIMEOUT_MS,
+  type AlterColumnAction,
+  type BackupOptions,
+  type BackupPayload,
   type BrowseOptions,
   type BrowseResult,
   type ColumnInfo,
   type ConnectionConfig,
+  type CreateObjectInput,
   type ExecuteOptions,
   type ExecuteResult,
   type IDatabaseAdapter,
+  type ObjectKind,
   type ObjectList,
   type ObjectRef,
   type ObjectStructure,
+  type RestoreOptions,
+  type RestoreResult,
   type ResultSet,
   type RowChange,
   type TableColumns,
@@ -114,7 +132,8 @@ export class SqliteAdapter implements IDatabaseAdapter {
   constructor(private readonly config: ConnectionConfig) {}
 
   private open(): SqliteSession {
-    const { filePath, readOnly } = this.config;
+    const { readOnly, uri } = this.config;
+    const filePath = uri ? sqliteFilePathFromUri(uri) : this.config.filePath;
     if (!path.isAbsolute(filePath)) throw badRequest('The SQLite file needs an absolute path');
     if (!existsSync(filePath)) throw notFound(`${filePath} does not exist`);
     return new SqliteSession(filePath, readOnly);
@@ -315,6 +334,238 @@ export class SqliteAdapter implements IDatabaseAdapter {
     } finally {
       options.signal.removeEventListener('abort', stop);
       session.end();
+    }
+  }
+
+  async backup(options: BackupOptions): Promise<BackupPayload> {
+    if (!options.includeSchema && !options.includeData) {
+      throw badRequest('Select at least schema or data to export');
+    }
+    const master = await this.rows<{ type: string; name: string; tbl_name: string; sql: string | null }>(
+      `SELECT type, name, tbl_name, sql FROM sqlite_master
+       WHERE name NOT LIKE 'sqlite!_%' ESCAPE '!' AND sql IS NOT NULL
+       ORDER BY rowid`,
+    );
+
+    const selected = options.objects && options.objects.length > 0 ? new Set(options.objects) : null;
+    const allTables = master.filter((item) => item.type === 'table' && (!selected || selected.has(item.name)));
+    const tableNames = allTables.map((item) => item.name);
+    const tableSet = new Set(tableNames);
+
+    const deps = new Map<string, Set<string>>();
+    for (const table of tableNames) {
+      const fks = await this.rows<{ table: string }>('SELECT "table" FROM pragma_foreign_key_list(?)', [table]);
+      deps.set(table, new Set(fks.map((fk) => fk.table)));
+    }
+    const orderedTables = sortTablesByDependencies(tableNames, deps);
+    const tableMap = new Map(allTables.map((item) => [item.name, item]));
+    const views = master.filter((item) => item.type === 'view' && (!selected || selected.has(item.name)));
+    const indexes = master.filter((item) => item.type === 'index' && tableSet.has(item.tbl_name));
+    const triggers = master.filter((item) => item.type === 'trigger' && tableSet.has(item.tbl_name));
+
+    const filePath = this.config.uri ? sqliteFilePathFromUri(this.config.uri) : this.config.filePath;
+    const baseName = path.basename(filePath, path.extname(filePath)) || options.database || 'sqlite';
+    const chunks: string[] = [sqlBackupHeader('sqlite', baseName), 'PRAGMA foreign_keys = OFF;', 'BEGIN TRANSACTION;', ''];
+    let totalRecords = 0;
+
+    if (options.dropExisting) {
+      for (const trigger of triggers) chunks.push(`DROP TRIGGER IF EXISTS ${quoteIdent(trigger.name, 'sqlite')};`);
+      for (const view of views) chunks.push(`DROP VIEW IF EXISTS ${quoteIdent(view.name, 'sqlite')};`);
+      for (const table of [...orderedTables].reverse()) chunks.push(`DROP TABLE IF EXISTS ${quoteIdent(table, 'sqlite')};`);
+      chunks.push('');
+    }
+
+    if (options.includeSchema) {
+      for (const table of orderedTables) {
+        const sql = tableMap.get(table)?.sql?.trim();
+        if (sql) chunks.push(`${sql.replace(/;$/, '')};`, '');
+      }
+    }
+
+    if (options.includeData) {
+      const session = this.explorer();
+      for (const table of orderedTables) {
+        const cols = (await this.columns({ database: 'main', name: table })).filter((col) => !col.generated);
+        if (cols.length === 0) continue;
+        const colNames = cols.map((col) => col.name);
+        const colExpr = colNames.map((name) => quoteIdent(name, 'sqlite')).join(', ');
+        const quotedTable = quoteIdent(table, 'sqlite');
+        let offset = 0;
+        const pageSize = 1000;
+        while (true) {
+          const result = await session.query(`SELECT ${colExpr} FROM ${quotedTable} LIMIT ${pageSize} OFFSET ${offset}`);
+          if (result.rows.length === 0) break;
+          totalRecords += result.rows.length;
+          const rawRows = result.rows.map((row) => row.map((cell) => toCell(cell)));
+          chunks.push(...buildInsertStatements(quotedTable, colNames, rawRows, 'sqlite'));
+          if (result.rows.length < pageSize) break;
+          offset += pageSize;
+        }
+        chunks.push('');
+      }
+
+      // Preserve AUTOINCREMENT sequence counters when present.
+      const hasSeq = await this.rows<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'",
+      );
+      if (hasSeq.length > 0 && orderedTables.length > 0) {
+        const seqRows = await this.rows<{ name: string; seq: number }>('SELECT name, seq FROM sqlite_sequence');
+        for (const seq of seqRows) {
+          if (!tableSet.has(seq.name)) continue;
+          chunks.push(
+            `DELETE FROM sqlite_sequence WHERE name = ${sqlLiteral(seq.name, 'sqlite')};`,
+            `INSERT INTO sqlite_sequence (name, seq) VALUES (${sqlLiteral(seq.name, 'sqlite')}, ${sqlLiteral(seq.seq, 'sqlite')});`,
+          );
+        }
+        chunks.push('');
+      }
+    }
+
+    if (options.includeSchema) {
+      for (const item of [...indexes, ...views, ...triggers]) {
+        const sql = item.sql?.trim();
+        if (sql) chunks.push(`${sql.replace(/;$/, '')};`);
+      }
+      chunks.push('');
+    }
+
+    chunks.push('COMMIT;', 'PRAGMA foreign_keys = ON;', '');
+    const content = Buffer.from(chunks.join('\n'), 'utf8');
+    const manifest = Buffer.from(
+      JSON.stringify(
+        {
+          format: 'crossdata-backup',
+          version: 1,
+          engine: 'sqlite',
+          database: baseName,
+          createdAt: new Date().toISOString(),
+          objects: orderedTables.length + views.length,
+          records: totalRecords,
+          files: [`${baseName}.sql`],
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+
+    return {
+      kind: 'sql',
+      baseName,
+      content,
+      zipEntries: [
+        { name: 'manifest.json', content: manifest },
+        { name: `${baseName}.sql`, content },
+      ],
+      stats: { objects: orderedTables.length + views.length, records: totalRecords },
+    };
+  }
+
+  async restore(options: RestoreOptions): Promise<RestoreResult> {
+    if (this.config.readOnly) throw badRequest('Cannot restore into a read-only connection');
+    const started = Date.now();
+    const entries = unpackRestoreFile(options.filename, options.data);
+    const scripts = extractSqlScripts(entries);
+    const session = this.open();
+    const warnings: string[] = [];
+    let executedStatements = 0;
+    let insertedRecords = 0;
+    let restoredObjects = 0;
+    let inTransaction = false;
+
+    try {
+      for (const script of scripts) {
+        for (const sql of splitSql(script, 'sqlite')) {
+          try {
+            const result = await session.query(sql, [], 1);
+            inTransaction = result.inTransaction;
+            executedStatements++;
+            if (/^INSERT\b/i.test(sql) && result.affectedRows) insertedRecords += result.affectedRows;
+            if (/^CREATE\s+(?:TABLE|VIEW)\b/i.test(sql)) restoredObjects++;
+          } catch (error) {
+            if (!options.continueOnError) throw error;
+            if (warnings.length < 100) warnings.push(describeError(error).message);
+          }
+        }
+      }
+      if (inTransaction) {
+        await session.query('COMMIT').catch(async () => {
+          await session.query('ROLLBACK').catch(() => {});
+        });
+      }
+    } catch (error) {
+      if (inTransaction) await session.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      session.end();
+    }
+
+    return {
+      restoredObjects,
+      executedStatements,
+      insertedRecords,
+      warnings,
+      durationMs: Date.now() - started,
+    };
+  }
+
+  async createDatabase(): Promise<void> {
+    throw badRequest('SQLite stores one database per file. Add a new SQLite connection for another database file.');
+  }
+
+  async dropDatabase(): Promise<void> {
+    throw badRequest('SQLite databases cannot be dropped from inside SQLite. Remove the file or delete the connection.');
+  }
+
+  async createObject(input: CreateObjectInput): Promise<void> {
+    const sql = buildCreateTableFromDraft(quoteIdent(input.name, 'sqlite'), input.columns ?? [], 'sqlite');
+    const session = this.explorer();
+    await this.withTimeout(session, session.query(sql), INTERNAL_TIMEOUT_MS);
+  }
+
+  async dropObject(ref: ObjectRef, kind?: ObjectKind): Promise<void> {
+    const kw = kind === 'view' ? 'VIEW' : 'TABLE';
+    const session = this.explorer();
+    await this.withTimeout(session, session.query(`DROP ${kw} IF EXISTS ${quoteIdent(ref.name, 'sqlite')}`), INTERNAL_TIMEOUT_MS);
+  }
+
+  async alterColumn(ref: ObjectRef, action: AlterColumnAction): Promise<void> {
+    const table = quoteIdent(ref.name, 'sqlite');
+    const session = this.explorer();
+    switch (action.kind) {
+      case 'add': {
+        const def = formatColumnDraft(action.column, 'sqlite');
+        await this.withTimeout(session, session.query(`ALTER TABLE ${table} ADD COLUMN ${def}`), INTERNAL_TIMEOUT_MS);
+        return;
+      }
+      case 'rename': {
+        await this.withTimeout(
+          session,
+          session.query(`ALTER TABLE ${table} RENAME COLUMN ${quoteIdent(action.from, 'sqlite')} TO ${quoteIdent(action.to, 'sqlite')}`),
+          INTERNAL_TIMEOUT_MS,
+        );
+        return;
+      }
+      case 'drop': {
+        await this.withTimeout(
+          session,
+          session.query(`ALTER TABLE ${table} DROP COLUMN ${quoteIdent(action.name, 'sqlite')}`),
+          INTERNAL_TIMEOUT_MS,
+        );
+        return;
+      }
+      case 'modify': {
+        const targetName = action.column.name.trim();
+        if (targetName && targetName !== action.name) {
+          await this.withTimeout(
+            session,
+            session.query(`ALTER TABLE ${table} RENAME COLUMN ${quoteIdent(action.name, 'sqlite')} TO ${quoteIdent(targetName, 'sqlite')}`),
+            INTERNAL_TIMEOUT_MS,
+          );
+          return;
+        }
+        throw badRequest('SQLite only supports adding, renaming, and dropping columns directly. Use a SQL migration to change column types or constraints.');
+      }
     }
   }
 

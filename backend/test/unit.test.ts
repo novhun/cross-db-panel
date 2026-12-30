@@ -1,11 +1,31 @@
 import { randomBytes } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import type { ColumnInfo } from '../src/adapters/base.adapter.js';
+import { extractSqlScripts, unpackRestoreFile } from '../src/utils/backup.js';
+import {
+  parseMysqlUri,
+  redisUriDatabase,
+  sqliteFilePathFromUri,
+  uriDatabase,
+  validateConnectionUri,
+  withPostgresUriDatabase,
+  withRedisUriDatabase,
+} from '../src/utils/connectionUri.js';
 import { decrypt, encrypt } from '../src/utils/crypto.js';
 import { parseMongoScript } from '../src/utils/mongoShell.js';
 import { parseRedisScript } from '../src/utils/redisCommands.js';
 import { splitSql } from '../src/utils/splitSql.js';
 import { buildChange, buildSelect, type SqlDialect } from '../src/utils/sql.js';
+import { buildCreateTableFromDraft, buildInsertStatements, sortTablesByDependencies, sqlLiteral } from '../src/utils/sqlDump.js';
+import {
+  buildCreateTableSql,
+  convertValueForMongo,
+  convertValueForSql,
+  normalizeColumnType,
+  toSqlType,
+} from '../src/utils/typeConverter.js';
+import { createZip, isZipBuffer, readZip } from '../src/utils/zip.js';
 
 describe('crypto', () => {
   const key = randomBytes(32);
@@ -128,4 +148,176 @@ it('reads redis-cli quoting', () => {
     ['GET', "it's"],
   ]);
   expect(() => parseRedisScript('GET "x')).toThrow(/Unbalanced/);
+});
+
+describe('connectionUri', () => {
+  it('validates schemes per engine', () => {
+    expect(validateConnectionUri('postgres', 'postgresql://user:pass@localhost:5432/app?sslmode=require')).toBeNull();
+    expect(validateConnectionUri('postgres', 'mysql://localhost:3306/app')).toMatch(/postgres:\/\//);
+    expect(validateConnectionUri('mysql', 'mariadb://root:pw@127.0.0.1:3306/shop')).toBeNull();
+    expect(validateConnectionUri('mysql', 'postgres://localhost/shop')).toMatch(/mysql:\/\//);
+    expect(validateConnectionUri('mongodb', 'mongodb+srv://u:p@cluster.example.net/app')).toBeNull();
+    expect(validateConnectionUri('redis', 'rediss://:secret@cache.example.net:6379/2')).toBeNull();
+    expect(validateConnectionUri('redis', 'redis://localhost:6379/notanumber')).toMatch(/number/);
+    expect(validateConnectionUri('sqlite', 'sqlite:///tmp/app.sqlite')).toBeNull();
+    expect(validateConnectionUri('sqlite', 'sqlite://relative.db')).toMatch(/valid|absolute/i);
+  });
+
+  it('extracts and replaces database names on Postgres and Redis URIs', () => {
+    expect(uriDatabase('postgresql://u:p@host:5432/prod_db?sslmode=require')).toBe('prod_db');
+    expect(withPostgresUriDatabase('postgresql://u:p@host:5432/prod_db?sslmode=require', 'analytics')).toBe(
+      'postgresql://u:p@host:5432/analytics?sslmode=require',
+    );
+    expect(withPostgresUriDatabase('postgres://u:p@h1:5432,h2:5432/db1?sslmode=require', 'db2')).toBe(
+      'postgres://u:p@h1:5432,h2:5432/db2?sslmode=require',
+    );
+    expect(redisUriDatabase('rediss://:pw@host:6379/3')).toBe('3');
+    expect(redisUriDatabase('redis://host:6379?db=4')).toBe('4');
+    expect(withRedisUriDatabase('rediss://:pw@host:6379/3?db=3&family=4', 7)).toBe('rediss://:pw@host:6379/7?family=4');
+    expect(sqliteFilePathFromUri('sqlite:///tmp/my%20app.sqlite')).toBe('/tmp/my app.sqlite');
+  });
+
+  it('parses MySQL and MariaDB URIs including SSL modes', () => {
+    expect(parseMysqlUri('mysql://alice:p%40ss@db.example:3307/shop?ssl-mode=REQUIRED&charset=utf8mb4')).toEqual({
+      host: 'db.example',
+      port: 3307,
+      user: 'alice',
+      password: 'p@ss',
+      database: 'shop',
+      ssl: { rejectUnauthorized: true },
+      charset: 'utf8mb4',
+    });
+    expect(parseMysqlUri('mariadb://root@localhost/app?ssl=true&allowPublicKeyRetrieval=true')).toMatchObject({
+      host: 'localhost',
+      port: 3306,
+      user: 'root',
+      database: 'app',
+      ssl: { rejectUnauthorized: true },
+      allowPublicKeyRetrieval: true,
+    });
+    expect(parseMysqlUri('mysql://u:p@host/db?ssl={"rejectUnauthorized":false}').ssl).toEqual({ rejectUnauthorized: false });
+    expect(parseMysqlUri('mysql://u:p@host/db?ssl-mode=DISABLED').ssl).toBeUndefined();
+  });
+});
+
+describe('zip and backup utilities', () => {
+  it('round-trips compressed and stored ZIP entries with UTF-8 names', () => {
+    const bigSql = Buffer.from('INSERT INTO items VALUES (1, \'hello world\');\n'.repeat(200), 'utf8');
+    const tiny = Buffer.from('ok', 'utf8');
+    const archive = createZip([
+      { name: 'manifest.json', content: tiny },
+      { name: 'dumps/café.sql', content: bigSql },
+    ]);
+    expect(isZipBuffer(archive)).toBe(true);
+    expect(archive.length).toBeLessThan(bigSql.length);
+    const extracted = readZip(archive);
+    expect(extracted.map((e) => e.name)).toEqual(['manifest.json', 'dumps/café.sql']);
+    expect(extracted[0]!.content.toString('utf8')).toBe('ok');
+    expect(extracted[1]!.content.equals(bigSql)).toBe(true);
+  });
+
+  it('rejects path traversal and corrupted ZIP checksums', () => {
+    expect(() => createZip([{ name: '../escape.sql', content: Buffer.from('x') }])).toThrow(/Invalid ZIP/);
+    const archive = createZip([{ name: 'a.sql', content: Buffer.from('SELECT 1;') }]);
+    // Flip a byte in the CRC32 field of the central directory or payload.
+    const tampered = Buffer.from(archive);
+    tampered[tampered.indexOf(Buffer.from('SELECT 1;'))]! ^= 0xff;
+    expect(() => readZip(tampered)).toThrow(/Checksum|decompress/i);
+  });
+
+  it('unpacks .sql, .zip, and .sql.gz files', () => {
+    const sql = 'CREATE TABLE t (id INT); INSERT INTO t VALUES (1);';
+    expect(extractSqlScripts(unpackRestoreFile('dump.sql', Buffer.from(sql)))).toEqual([sql]);
+    expect(extractSqlScripts(unpackRestoreFile('dump.sql.gz', gzipSync(Buffer.from(sql))))).toEqual([sql]);
+    const zip = createZip([
+      { name: 'manifest.json', content: Buffer.from('{}') },
+      { name: '01_schema.sql', content: Buffer.from('CREATE TABLE t (id INT);') },
+      { name: '02_data.sql', content: Buffer.from('INSERT INTO t VALUES (1);') },
+    ]);
+    expect(extractSqlScripts(unpackRestoreFile('dump.zip', zip))).toEqual([
+      'CREATE TABLE t (id INT);',
+      'INSERT INTO t VALUES (1);',
+    ]);
+  });
+
+  it('formats SQL literals, dependency order, and MySQL DELIMITER scripts', () => {
+    expect(sqlLiteral(null, 'postgres')).toBe('NULL');
+    expect(sqlLiteral(true, 'postgres')).toBe('TRUE');
+    expect(sqlLiteral(true, 'mysql')).toBe('1');
+    expect(sqlLiteral("O'Brien\\n", 'mysql')).toBe("'O''Brien\\\\n'");
+    expect(sqlLiteral({ $hex: 'deadbeef' }, 'postgres')).toBe("'\\xdeadbeef'::bytea");
+    expect(sqlLiteral({ $hex: 'deadbeef' }, 'sqlite')).toBe("X'deadbeef'");
+    expect(buildInsertStatements('"items"', ['id', 'name'], [[1, "a'b"], [2, null]], 'sqlite')).toEqual([
+      `INSERT INTO "items" ("id", "name") VALUES\n  (1, 'a''b'),\n  (2, NULL);`,
+    ]);
+    const ordered = sortTablesByDependencies(
+      ['order_items', 'orders', 'users'],
+      new Map([
+        ['order_items', new Set(['orders'])],
+        ['orders', new Set(['users'])],
+        ['users', new Set()],
+      ]),
+    );
+    expect(ordered).toEqual(['users', 'orders', 'order_items']);
+
+    const mysqlScript = `
+      # comment
+      /*!40101 SET NAMES utf8mb4 */;
+      DELIMITER ;;
+      CREATE TRIGGER t AFTER INSERT ON a FOR EACH ROW BEGIN INSERT INTO b VALUES ('x\\';y'); END;;
+      DELIMITER ;
+      SELECT 1;
+    `;
+    expect(splitSql(mysqlScript, 'mysql')).toHaveLength(3);
+  });
+});
+
+describe('cross-database type conversion and DDL builder', () => {
+  it('maps native types across engines', () => {
+    expect(normalizeColumnType('jsonb', 'postgres')).toBe('json');
+    expect(normalizeColumnType('tinyint(1)', 'mysql')).toBe('boolean');
+    expect(normalizeColumnType('objectId', 'mongodb')).toBe('string');
+    expect(toSqlType('boolean', 'postgres')).toBe('BOOLEAN');
+    expect(toSqlType('boolean', 'mysql')).toBe('TINYINT(1)');
+    expect(toSqlType('text', 'mysql', { primaryKey: true })).toBe('VARCHAR(255)');
+    expect(toSqlType('binary', 'postgres')).toBe('BYTEA');
+    expect(toSqlType('binary', 'mysql')).toBe('LONGBLOB');
+    expect(toSqlType('binary', 'sqlite')).toBe('BLOB');
+  });
+
+  it('converts values across SQL and MongoDB cleanly', () => {
+    expect(convertValueForSql('2026-01-15T10:20:30.123Z', 'datetime', 'mysql')).toBe('2026-01-15 10:20:30');
+    expect(convertValueForSql({ $oid: '507f1f77bcf86cd799439011' }, 'string', 'postgres')).toBe('507f1f77bcf86cd799439011');
+    expect(convertValueForSql(1, 'boolean', 'postgres')).toBe(true);
+    expect(convertValueForSql(true, 'boolean', 'sqlite')).toBe(1);
+    expect(convertValueForMongo('{"a":1}', 'json')).toEqual({ a: 1 });
+    expect(convertValueForMongo({ $hex: '6869' }, 'binary')).toEqual({ $binary: { base64: 'aGk=', subType: '00' } });
+  });
+
+  it('generates target CREATE TABLE DDL from drafts and canonical columns', () => {
+    const mysqlDdl = buildCreateTableFromDraft(
+      '`users`',
+      [
+        { name: 'id', type: 'INT', nullable: false, primaryKey: true, autoIncrement: true },
+        { name: 'email', type: 'VARCHAR(255)', nullable: false, unique: true },
+      ],
+      'mysql',
+    );
+    expect(mysqlDdl).toContain('`id` INT NOT NULL AUTO_INCREMENT');
+    expect(mysqlDdl).toContain('PRIMARY KEY (`id`)');
+    expect(mysqlDdl).toContain('UNIQUE');
+
+    const pgDdl = buildCreateTableSql(
+      'users',
+      [
+        { name: 'id', canonicalType: 'integer', nullable: false, primaryKey: true, autoIncrement: true },
+        { name: 'meta', canonicalType: 'json', nullable: true, primaryKey: false, autoIncrement: false },
+      ],
+      'postgres',
+      { schema: 'public', ifNotExists: true },
+    );
+    expect(pgDdl).toContain('CREATE TABLE IF NOT EXISTS "public"."users"');
+    expect(pgDdl).toContain('"id" INTEGER GENERATED BY DEFAULT AS IDENTITY NOT NULL');
+    expect(pgDdl).toContain('"meta" JSONB');
+  });
 });
