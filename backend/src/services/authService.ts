@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { DB_TYPES, type ConnectionConfig, type DbType } from '../adapters/base.adapter.js';
@@ -206,7 +206,7 @@ export class AuthService {
     this.usedJtis.set(payload.jti, payload.exp);
 
     const id = randomBytes(32).toString('base64url');
-    const connectionId = `sso-${randomBytes(12).toString('hex')}`;
+    const connectionId = randomUUID();
     const connection: ConnectionConfig = {
       id: connectionId,
       name: payload.name,

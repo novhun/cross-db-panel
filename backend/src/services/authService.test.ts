@@ -53,7 +53,7 @@ describe('SSO tokens and AuthService', () => {
 
     const session = auth.launchWithSso(token);
     expect(session.mode).toBe('sso');
-    expect(session.connection?.id).toMatch(/^sso-/);
+    expect(session.connection?.id).toMatch(/^[0-9a-f-]{36}$/i);
     expect(auth.getEphemeralConnection(session.connection!.id)?.password).toBe('super-secret-password');
 
     // Replay must fail.
