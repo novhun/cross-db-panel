@@ -9,19 +9,20 @@ set -euo pipefail
 # via Cloudflare DNS-01 for domains like *.crossdata.example.com), and configures
 # UFW firewall.
 #
-# Usage (interactive):
-#   sudo ./deploy.sh
+# Usage (1-click install on a fresh Ubuntu / Debian VPS):
+#   curl -fsSL https://raw.githubusercontent.com/novhun/cross-db-panel/main/deploy.sh | sudo bash
 #
 # Usage (non-interactive example for wildcard SSO):
-#   sudo DOMAIN='*.crossdata.crosstech.asia' \
-#        AUTH_MODE='sso' \
-#        CLOUDFLARE_API_TOKEN='cf_token_here' \
-#        APP_NAME='CrossData' \
-#        ./deploy.sh
+#   curl -fsSL https://raw.githubusercontent.com/novhun/cross-db-panel/main/deploy.sh | sudo \
+#     DOMAIN='*.crossdata.crosstech.asia' \
+#     AUTH_MODE='sso' \
+#     CLOUDFLARE_API_TOKEN='cf_token_here' \
+#     APP_NAME='CrossData' \
+#     bash
 # ==============================================================================
 
 if [[ "${EUID}" -ne 0 ]]; then
-  echo "ERROR: Please run this script as root (e.g. sudo ./deploy.sh)." >&2
+  echo "ERROR: Please run this script as root (e.g. sudo bash)." >&2
   exit 1
 fi
 
@@ -30,11 +31,18 @@ if ! command -v apt-get >/dev/null 2>&1; then
   exit 1
 fi
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
+REPO_URL="${REPO_URL:-https://github.com/novhun/cross-db-panel.git}"
+REPO_BRANCH="${REPO_BRANCH:-main}"
 APP_USER="${APP_USER:-crossdb}"
 APP_DIR="${APP_DIR:-/opt/cross-db}"
 PORT="${PORT:-4000}"
 ENV_FILE="${APP_DIR}/backend/.env"
+
+HAS_TTY=false
+if [[ -t 0 ]] || { [[ -r /dev/tty ]] && exec 3</dev/tty 2>/dev/null; }; then
+  HAS_TTY=true
+fi
 
 info()  { printf '\033[1;34m[INFO]\033[0m %s\n' "$*"; }
 ok()    { printf '\033[1;32m[OK]\033[0m %s\n' "$*"; }
@@ -56,16 +64,16 @@ prompt_default() {
   if [[ -n "${current}" ]]; then
     return
   fi
-  if [[ ! -t 0 ]]; then
+  if [[ "${HAS_TTY}" != true ]]; then
     printf -v "${var_name}" '%s' "${default_val}"
     return
   fi
   local reply=""
   if [[ -n "${default_val}" ]]; then
-    read -r -p "${prompt_text} [${default_val}]: " reply
+    read -r -p "${prompt_text} [${default_val}]: " reply </dev/tty
     printf -v "${var_name}" '%s' "${reply:-${default_val}}"
   else
-    read -r -p "${prompt_text}: " reply
+    read -r -p "${prompt_text}: " reply </dev/tty
     printf -v "${var_name}" '%s' "${reply}"
   fi
 }
@@ -78,18 +86,18 @@ prompt_secret() {
   if [[ -n "${current}" ]]; then
     return
   fi
-  if [[ ! -t 0 ]]; then
+  if [[ "${HAS_TTY}" != true ]]; then
     printf -v "${var_name}" '%s' "${default_val}"
     return
   fi
   local reply=""
   if [[ -n "${default_val}" ]]; then
-    read -r -s -p "${prompt_text} [press Enter to keep/auto-generate]: " reply
-    echo
+    read -r -s -p "${prompt_text} [press Enter to keep/auto-generate]: " reply </dev/tty
+    echo >/dev/tty
     printf -v "${var_name}" '%s' "${reply:-${default_val}}"
   else
-    read -r -s -p "${prompt_text}: " reply
-    echo
+    read -r -s -p "${prompt_text}: " reply </dev/tty
+    echo >/dev/tty
     printf -v "${var_name}" '%s' "${reply}"
   fi
 }
@@ -139,8 +147,7 @@ if [[ "${IS_WILDCARD}" == true ]]; then
   if [[ -f /etc/caddy/cloudflare.env ]]; then
     EXISTING_CF_TOKEN="$(grep -E '^CLOUDFLARE_API_TOKEN=' /etc/caddy/cloudflare.env | head -n 1 | cut -d= -f2- || true)"
   fi
-  prompt_secret CLOUDFLARE_API_TOKEN "Cloudflare API Token (Zone:DNS:Edit for wildcard SSL)" "${EXISTING_CF_TOKEN}"
-  [[ -n "${CLOUDFLARE_API_TOKEN}" ]] || die "CLOUDFLARE_API_TOKEN is required for wildcard SSL (${DOMAIN})."
+  prompt_secret CLOUDFLARE_API_TOKEN "Cloudflare API Token (optional — leave blank for automatic On-Demand HTTPS)" "${EXISTING_CF_TOKEN}"
 fi
 
 prompt_default APP_NAME "App brand name" "${EXISTING_APP_NAME:-CrossData}"
@@ -149,7 +156,18 @@ DISABLED_ENGINES="${DISABLED_ENGINES:-sqlite}"
 SESSION_IDLE_MS="${SESSION_IDLE_MS:-1800000}"
 ENCRYPTION_KEY="${ENCRYPTION_KEY:-${EXISTING_ENC_KEY:-$(openssl rand -hex 32)}}"
 
-# ---- 2. System packages & Node.js 22 ----------------------------------------
+# ---- 2. Swap (for 1 GB RAM servers), system packages & Node.js 22 ------------
+
+TOTAL_RAM_MB="$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 2048)"
+if [[ "${TOTAL_RAM_MB}" -lt 1800 && ! -f /swapfile ]] && ! swapon --show | grep -q .; then
+  info "Low RAM detected (${TOTAL_RAM_MB} MB); adding 1 GB swapfile for smooth builds..."
+  fallocate -l 1G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=1024 status=none
+  chmod 600 /swapfile
+  mkswap /swapfile >/dev/null
+  swapon /swapfile
+  grep -q '/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+  ok "1 GB swapfile enabled."
+fi
 
 info "Installing system packages..."
 export DEBIAN_FRONTEND=noninteractive
@@ -180,21 +198,35 @@ if ! id -u "${APP_USER}" >/dev/null 2>&1; then
 fi
 
 mkdir -p "${APP_DIR}"
-if [[ "${SCRIPT_DIR}" != "${APP_DIR}" ]]; then
-  if [[ ! -f "${SCRIPT_DIR}/package.json" ]]; then
-    die "Run deploy.sh from inside the cross-db repository directory."
+if [[ -f "${SCRIPT_DIR}/package.json" && -d "${SCRIPT_DIR}/backend" && -d "${SCRIPT_DIR}/frontend" ]]; then
+  if [[ "${SCRIPT_DIR}" != "${APP_DIR}" ]]; then
+    info "Syncing local repository to ${APP_DIR}..."
+    rsync -a --delete \
+      --exclude '.git' \
+      --exclude 'node_modules' \
+      --exclude 'backend/node_modules' \
+      --exclude 'frontend/node_modules' \
+      --exclude 'backend/data' \
+      --exclude 'backend/.env' \
+      --exclude 'backend/dist' \
+      --exclude 'frontend/dist' \
+      "${SCRIPT_DIR}/" "${APP_DIR}/"
   fi
-  info "Syncing repository to ${APP_DIR}..."
-  rsync -a --delete \
-    --exclude '.git' \
-    --exclude 'node_modules' \
-    --exclude 'backend/node_modules' \
-    --exclude 'frontend/node_modules' \
-    --exclude 'backend/data' \
-    --exclude 'backend/.env' \
-    --exclude 'backend/dist' \
-    --exclude 'frontend/dist' \
-    "${SCRIPT_DIR}/" "${APP_DIR}/"
+else
+  if [[ -d "${APP_DIR}/.git" ]]; then
+    info "Updating CrossData from ${REPO_URL} (${REPO_BRANCH})..."
+    git -C "${APP_DIR}" fetch --depth 1 origin "${REPO_BRANCH}"
+    git -C "${APP_DIR}" reset --hard "origin/${REPO_BRANCH}"
+  else
+    info "Cloning CrossData from ${REPO_URL} (${REPO_BRANCH})..."
+    TMP_CLONE="$(mktemp -d)"
+    git clone --depth 1 --branch "${REPO_BRANCH}" "${REPO_URL}" "${TMP_CLONE}"
+    rsync -a --delete \
+      --exclude 'backend/data' \
+      --exclude 'backend/.env' \
+      "${TMP_CLONE}/" "${APP_DIR}/"
+    rm -rf "${TMP_CLONE}"
+  fi
 fi
 
 info "Installing dependencies and building CrossData..."
@@ -302,7 +334,7 @@ install_caddy() {
   fi
 
   local url="https://caddyserver.com/api/download?os=linux&arch=${arch}"
-  if [[ "${IS_WILDCARD}" == true ]]; then
+  if [[ "${IS_WILDCARD}" == true && -n "${CLOUDFLARE_API_TOKEN:-}" ]]; then
     url="${url}&p=github.com%2Fcaddy-dns%2Fcloudflare"
     info "Downloading Caddy with Cloudflare DNS-01 plugin (${arch})..."
   else
@@ -341,7 +373,7 @@ EOF
 
 install_caddy
 
-if [[ "${IS_WILDCARD}" == true ]]; then
+if [[ "${IS_WILDCARD}" == true && -n "${CLOUDFLARE_API_TOKEN:-}" ]]; then
   printf 'CLOUDFLARE_API_TOKEN=%s\n' "${CLOUDFLARE_API_TOKEN}" > /etc/caddy/cloudflare.env
   chown root:caddy /etc/caddy/cloudflare.env
   chmod 640 /etc/caddy/cloudflare.env
@@ -357,7 +389,27 @@ ${DOMAIN} {
   }
 }
 EOF
+elif [[ "${IS_WILDCARD}" == true ]]; then
+  rm -f /etc/caddy/cloudflare.env
+  cat > /etc/caddy/Caddyfile <<EOF
+{
+  on_demand_tls {
+    ask http://127.0.0.1:${PORT}/api/tls-check
+  }
+}
+
+https://${DOMAIN} {
+  tls {
+    on_demand
+  }
+  encode zstd gzip
+  reverse_proxy 127.0.0.1:${PORT} {
+    flush_interval -1
+  }
+}
+EOF
 else
+  rm -f /etc/caddy/cloudflare.env
   cat > /etc/caddy/Caddyfile <<EOF
 ${DOMAIN} {
   encode zstd gzip
@@ -435,5 +487,5 @@ echo "3) Useful commands:"
 echo "   Logs (App)   : journalctl -u cross-db -f"
 echo "   Logs (HTTPS) : journalctl -u caddy -f"
 echo "   Restart      : systemctl restart cross-db"
-echo "   Update       : git pull && sudo ./deploy.sh"
+echo "   Update       : curl -fsSL https://raw.githubusercontent.com/novhun/cross-db-panel/main/deploy.sh | sudo bash"
 echo "========================================================================"

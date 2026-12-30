@@ -25,6 +25,38 @@ npm run build
 npm start        # http://localhost:4000
 ```
 
+## 1-Click Production Deploy (Ubuntu / Debian VPS)
+
+Deploy CrossData with Node.js 22, hardened `systemd`, UFW firewall, and automatic HTTPS (Caddy) in one command:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/novhun/cross-db-panel/main/deploy.sh | sudo bash
+```
+
+**Single domain with built-in password login:**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/novhun/cross-db-panel/main/deploy.sh | sudo \
+  DOMAIN='db.example.com' \
+  AUTH_MODE='password' \
+  ADMIN_USER='admin' \
+  ADMIN_PASSWORD='choose-a-strong-password' \
+  bash
+```
+
+**Wildcard domain with Multi-Tenant SSO (for Cloud / SaaS dashboards):**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/novhun/cross-db-panel/main/deploy.sh | sudo \
+  DOMAIN='*.crossdata.example.com' \
+  AUTH_MODE='sso' \
+  CLOUDFLARE_API_TOKEN='your-cloudflare-dns-edit-token' \
+  APP_NAME='CrossData' \
+  bash
+```
+
+Re-run the same command anytime to update to the latest version while keeping your existing secrets and data.
+
 ## What it does
 
 - Saves connections (host/port or connection strings for every engine), with passwords and connection strings encrypted (AES-256-GCM).

@@ -6,7 +6,7 @@ import path from 'node:path';
 import { config } from './config.js';
 import { LocalStore } from './db/localStore.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
-import { localGuard } from './middleware/localGuard.js';
+import { hostMatches, localGuard } from './middleware/localGuard.js';
 import { authRoutes, createAuthGuard } from './routes/auth.routes.js';
 import { backupRoutes } from './routes/backup.routes.js';
 import { connectionsRoutes } from './routes/connections.routes.js';
@@ -67,6 +67,15 @@ export function createApp(): { app: Express; close(): Promise<void> } {
   );
 
   const api = express.Router();
+  // Used by Caddy's `on_demand_tls` (`ask`) to approve certificates only for ALLOWED_HOSTS.
+  api.get('/tls-check', (req, res) => {
+    const domain = typeof req.query.domain === 'string' ? req.query.domain : '';
+    if (hostMatches(domain, config.ALLOWED_HOSTS)) {
+      res.status(200).send('ok');
+      return;
+    }
+    res.status(403).send('forbidden');
+  });
   api.use(localGuard);
   api.use(
     cors({
