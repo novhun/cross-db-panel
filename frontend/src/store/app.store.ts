@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
-import { api } from '../lib/api';
+import { api, type AuthStatus } from '../lib/api';
 import type { Connection, DbObject, ObjectList, ObjectRef, TableColumns } from '../lib/types';
 
 export type Tab =
@@ -22,7 +22,14 @@ export interface Confirmation {
   title: string;
   message: string;
   confirmLabel: string;
+  cancelLabel?: string;
+  tone?: 'danger' | 'primary';
   resolve(confirmed: boolean): void;
+}
+
+export interface LoadingTask {
+  id: number;
+  label: string;
 }
 
 /** Objects of one database. `error` is set when they could not be read. */
@@ -40,6 +47,7 @@ interface AppState {
   timeoutMs: number;
 
   connections: Connection[] | null;
+  auth: AuthStatus | null;
   loadError: string | null;
   statuses: Record<string, ConnectionStatus>;
   databases: Record<string, string[]>;
@@ -50,6 +58,7 @@ interface AppState {
   dirtyTabs: Record<string, boolean>;
   toasts: Toast[];
   confirmation: Confirmation | null;
+  loadingTasks: LoadingTask[];
   /** The connection being edited, `'new'`, or null when the dialog is closed. */
   editing: Connection | 'new' | null;
   /** Active database backup/restore modal target, or null when closed. */
@@ -66,7 +75,10 @@ interface AppState {
   toast(message: string, kind?: Toast['kind']): void;
   dismissToast(id: number): void;
   confirm(options: Omit<Confirmation, 'resolve'>): Promise<boolean>;
+  withLoading<T>(label: string, fn: () => Promise<T>): Promise<T>;
 
+  loadAuth(): Promise<AuthStatus | null>;
+  logout(): Promise<void>;
   loadConnections(): Promise<void>;
   connect(id: string): Promise<boolean>;
   disconnect(id: string): Promise<void>;
@@ -93,6 +105,7 @@ const without = <T>(record: Record<string, T>, drop: (key: string) => boolean): 
   Object.fromEntries(Object.entries(record).filter(([key]) => !drop(key)));
 
 let nextToastId = 1;
+let nextLoadingId = 1;
 const connecting = new Map<string, Promise<boolean>>();
 
 export const useApp = create<AppState>()(
@@ -106,6 +119,7 @@ export const useApp = create<AppState>()(
       timeoutMs: 30_000,
 
       connections: null,
+      auth: null,
       loadError: null,
       statuses: {},
       databases: {},
@@ -115,6 +129,7 @@ export const useApp = create<AppState>()(
       dirtyTabs: {},
       toasts: [],
       confirmation: null,
+      loadingTasks: [],
       editing: null,
       backupDialog: null,
       createDbDialog: null,
@@ -131,6 +146,49 @@ export const useApp = create<AppState>()(
       },
       dismissToast: (id) => set((state) => ({ toasts: state.toasts.filter((toast) => toast.id !== id) })),
       confirm: (options) => new Promise((resolve) => set({ confirmation: { ...options, resolve } })),
+      async withLoading(label, fn) {
+        const id = nextLoadingId++;
+        set((state) => ({ loadingTasks: [...state.loadingTasks, { id, label }] }));
+        try {
+          return await fn();
+        } finally {
+          set((state) => ({ loadingTasks: state.loadingTasks.filter((task) => task.id !== id) }));
+        }
+      },
+
+      async loadAuth() {
+        try {
+          const auth = await api.authStatus();
+          set({ auth, loadError: null });
+          if (auth.appName) document.title = auth.appName;
+          if (auth.authenticated) {
+            await get().loadConnections();
+            if (auth.authMode === 'sso' && auth.ssoConnection) {
+              get().toggle(auth.ssoConnection.id, true);
+              void get().connect(auth.ssoConnection.id);
+            }
+          }
+          return auth;
+        } catch (error) {
+          set({ loadError: errorMessage(error) });
+          return null;
+        }
+      },
+
+      async logout() {
+        await api.logout().catch(() => {});
+        set({
+          connections: null,
+          statuses: {},
+          databases: {},
+          objects: {},
+          columns: {},
+          tabs: [],
+          activeTabId: null,
+          dirtyTabs: {},
+        });
+        await get().loadAuth();
+      },
 
       async loadConnections() {
         try {
@@ -149,7 +207,8 @@ export const useApp = create<AppState>()(
       connect(id) {
         const running = connecting.get(id);
         if (running) return running;
-        const attempt = (async () => {
+        const name = get().connections?.find((c) => c.id === id)?.name ?? 'database';
+        const attempt = get().withLoading(`Connecting to ${name}…`, async () => {
           set((state) => ({ statuses: { ...state.statuses, [id]: { state: 'connecting' } } }));
           try {
             const { version } = await api.connect(id);
@@ -165,7 +224,7 @@ export const useApp = create<AppState>()(
           } finally {
             connecting.delete(id);
           }
-        })();
+        });
         connecting.set(id, attempt);
         return attempt;
       },
@@ -180,13 +239,17 @@ export const useApp = create<AppState>()(
         const confirmed = await get().confirm({
           title: `Delete “${connection.name}”?`,
           message: 'This removes the saved connection and closes its tabs. The database itself is not touched.',
-          confirmLabel: 'Delete connection',
+          confirmLabel: 'Yes, delete connection',
+          cancelLabel: 'No',
+          tone: 'danger',
         });
         if (!confirmed) return;
         try {
-          await api.deleteConnection(connection.id);
-          get().forget(connection.id);
-          await get().loadConnections();
+          await get().withLoading(`Deleting connection ${connection.name}…`, async () => {
+            await api.deleteConnection(connection.id);
+            get().forget(connection.id);
+            await get().loadConnections();
+          });
         } catch (error) {
           get().toast(errorMessage(error), 'error');
         }
@@ -238,29 +301,33 @@ export const useApp = create<AppState>()(
         const confirmed = await get().confirm({
           title: `Drop database “${database}”?`,
           message: `This permanently deletes the entire “${database}” database on ${connection.name}. This cannot be undone.`,
-          confirmLabel: 'Drop database',
+          confirmLabel: 'Yes, drop database',
+          cancelLabel: 'No',
+          tone: 'danger',
         });
         if (!confirmed) return;
         try {
-          await api.dropDatabase(connection.id, database);
-          const prefix = databaseKey(connection.id, database);
-          set((state) => {
-            const tabs = state.tabs.filter(
-              (tab) =>
-                !(
-                  tab.connectionId === connection.id &&
-                  ((tab.kind === 'table' && tab.ref.database === database) || (tab.kind === 'query' && tab.database === database))
-                ),
-            );
-            const activeTabId = tabs.some((tab) => tab.id === state.activeTabId) ? state.activeTabId : (tabs[0]?.id ?? null);
-            return {
-              tabs,
-              activeTabId,
-              objects: without(state.objects, (k) => k === prefix),
-              columns: without(state.columns, (k) => k === prefix),
-            };
+          await get().withLoading(`Dropping database ${database}…`, async () => {
+            await api.dropDatabase(connection.id, database);
+            const prefix = databaseKey(connection.id, database);
+            set((state) => {
+              const tabs = state.tabs.filter(
+                (tab) =>
+                  !(
+                    tab.connectionId === connection.id &&
+                    ((tab.kind === 'table' && tab.ref.database === database) || (tab.kind === 'query' && tab.database === database))
+                  ),
+              );
+              const activeTabId = tabs.some((tab) => tab.id === state.activeTabId) ? state.activeTabId : (tabs[0]?.id ?? null);
+              return {
+                tabs,
+                activeTabId,
+                objects: without(state.objects, (k) => k === prefix),
+                columns: without(state.columns, (k) => k === prefix),
+              };
+            });
+            await get().refreshDatabases(connection.id);
           });
-          await get().refreshDatabases(connection.id);
           get().toast(`Dropped database “${database}”`);
         } catch (error) {
           get().toast(errorMessage(error), 'error');
@@ -272,24 +339,28 @@ export const useApp = create<AppState>()(
         const confirmed = await get().confirm({
           title: `Drop ${kind} “${label}”?`,
           message: `This permanently deletes ${kind} “${label}” from ${ref.database}. This cannot be undone.`,
-          confirmLabel: `Drop ${kind}`,
+          confirmLabel: `Yes, drop ${kind}`,
+          cancelLabel: 'No',
+          tone: 'danger',
         });
         if (!confirmed) return;
         try {
-          await api.dropObject(connection.id, ref, kind);
-          const tabId = JSON.stringify([connection.id, ref.database, ref.schema ?? '', ref.name]);
-          const dbKey = databaseKey(connection.id, ref.database);
-          set((state) => {
-            const tabs = state.tabs.filter((tab) => tab.id !== tabId);
-            const activeTabId = state.activeTabId === tabId ? (tabs[0]?.id ?? null) : state.activeTabId;
-            return {
-              tabs,
-              activeTabId,
-              columns: without(state.columns, (k) => k === dbKey),
-              dirtyTabs: without(state.dirtyTabs, (k) => k === tabId),
-            };
+          await get().withLoading(`Dropping ${kind} ${label}…`, async () => {
+            await api.dropObject(connection.id, ref, kind);
+            const tabId = JSON.stringify([connection.id, ref.database, ref.schema ?? '', ref.name]);
+            const dbKey = databaseKey(connection.id, ref.database);
+            set((state) => {
+              const tabs = state.tabs.filter((tab) => tab.id !== tabId);
+              const activeTabId = state.activeTabId === tabId ? (tabs[0]?.id ?? null) : state.activeTabId;
+              return {
+                tabs,
+                activeTabId,
+                columns: without(state.columns, (k) => k === dbKey),
+                dirtyTabs: without(state.dirtyTabs, (k) => k === tabId),
+              };
+            });
+            await get().loadObjects(connection.id, ref.database);
           });
-          await get().loadObjects(connection.id, ref.database);
           get().toast(`Dropped ${kind} “${label}”`);
         } catch (error) {
           get().toast(errorMessage(error), 'error');
@@ -332,7 +403,9 @@ export const useApp = create<AppState>()(
           const confirmed = await get().confirm({
             title: 'Discard unsaved edits?',
             message: 'This tab has changes that are not saved to the database.',
-            confirmLabel: 'Discard edits',
+            confirmLabel: 'Yes, discard edits',
+            cancelLabel: 'No',
+            tone: 'danger',
           });
           if (!confirmed) return;
         }
@@ -352,7 +425,9 @@ export const useApp = create<AppState>()(
           const confirmed = await get().confirm({
             title: 'Discard unsaved edits?',
             message: `${dirtyCount} ${dirtyCount === 1 ? 'tab has' : 'tabs have'} unsaved changes that will be discarded.`,
-            confirmLabel: 'Discard and close',
+            confirmLabel: 'Yes, discard & close',
+            cancelLabel: 'No',
+            tone: 'danger',
           });
           if (!confirmed) return;
         }
@@ -372,7 +447,9 @@ export const useApp = create<AppState>()(
           const confirmed = await get().confirm({
             title: 'Discard unsaved edits?',
             message: `${dirtyCount} ${dirtyCount === 1 ? 'table tab has' : 'table tabs have'} unsaved changes that will be discarded.`,
-            confirmLabel: 'Discard and close',
+            confirmLabel: 'Yes, discard & close',
+            cancelLabel: 'No',
+            tone: 'danger',
           });
           if (!confirmed) return;
         }
@@ -395,7 +472,9 @@ export const useApp = create<AppState>()(
           const confirmed = await get().confirm({
             title: 'Discard unsaved edits?',
             message: `${dirtyCount} ${dirtyCount === 1 ? 'tab has' : 'tabs have'} unsaved changes that will be discarded.`,
-            confirmLabel: 'Discard and close all',
+            confirmLabel: 'Yes, discard & close all',
+            cancelLabel: 'No',
+            tone: 'danger',
           });
           if (!confirmed) return;
         }

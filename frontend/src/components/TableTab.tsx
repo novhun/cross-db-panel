@@ -10,7 +10,7 @@ import { DataGrid, type CellPosition, type GridColumn, type GridRow } from './Da
 import { ExportMenu } from './ExportMenu';
 import { FilterBar } from './FilterBar';
 import { StructureView } from './StructureView';
-import { Button, ErrorText, IconButton, Modal, Select, Spinner } from './ui';
+import { Button, ErrorText, IconButton, LoadingBar, Modal, Select, Spinner } from './ui';
 
 const PAGE_SIZES = [50, 100, 200, 500];
 
@@ -60,7 +60,7 @@ function AddDocument({ onAdd, onClose }: { onAdd(values: RowValues): Promise<voi
 }
 
 export function TableTab({ tab, connection, visible }: { tab: Extract<Tab, { kind: 'table' }>; connection: Connection; visible: boolean }) {
-  const { toast, confirm, setDirty } = useApp.getState();
+  const { toast, confirm, setDirty, withLoading } = useApp.getState();
   const [view, setView] = useState<'data' | 'structure'>('data');
   const [version, setVersion] = useState(0);
   const [page, setPage] = useState(0);
@@ -139,7 +139,13 @@ export function TableTab({ tab, connection, visible }: { tab: Extract<Tab, { kin
   const leavePage = async (action: () => void) => {
     if (
       pendingCount === 0 ||
-      (await confirm({ title: 'Discard unsaved edits?', message: 'Loading other rows drops the changes you have not saved.', confirmLabel: 'Discard edits' }))
+      (await confirm({
+        title: 'Discard unsaved edits?',
+        message: 'Loading other rows drops the changes you have not saved.',
+        confirmLabel: 'Yes, discard edits',
+        cancelLabel: 'No',
+        tone: 'danger',
+      }))
     ) {
       action();
     }
@@ -203,6 +209,23 @@ export function TableTab({ tab, connection, visible }: { tab: Extract<Tab, { kin
 
   const save = async () => {
     if (!result) return;
+    const deleteCount = pending.deleted.size;
+    const editCount = Object.keys(pending.edits).filter((id) => !pending.deleted.has(id)).length;
+    const insertCount = pending.inserted.length;
+    const parts = [
+      insertCount > 0 ? `${insertCount} insert${insertCount === 1 ? '' : 's'}` : '',
+      editCount > 0 ? `${editCount} update${editCount === 1 ? '' : 's'}` : '',
+      deleteCount > 0 ? `${deleteCount} delete${deleteCount === 1 ? '' : 's'}` : '',
+    ].filter(Boolean);
+    const ok = await confirm({
+      title: `Save changes to “${tab.title}”?`,
+      message: `Apply ${parts.join(', ')} to ${tab.ref.database}.${tab.title}?`,
+      confirmLabel: 'Yes, save changes',
+      cancelLabel: 'No',
+      tone: deleteCount > 0 ? 'danger' : 'primary',
+    });
+    if (!ok) return;
+
     const keyOf = (id: string): RowValues =>
       Object.fromEntries(columns.flatMap((column, i) => (column.primaryKey ? [[column.name, result.rows[Number(id)]![i]!]] : [])));
     const changes: RowChange[] = [
@@ -215,7 +238,9 @@ export function TableTab({ tab, connection, visible }: { tab: Extract<Tab, { kin
     setSaving(true);
     setSaveError(null);
     try {
-      const { saved } = await api.mutate(connection.id, tab.ref, changes);
+      const { saved } = await withLoading(`Saving changes to ${tab.title}…`, () =>
+        api.mutate(connection.id, tab.ref, changes),
+      );
       toast(`Saved ${saved} ${saved === 1 ? 'change' : 'changes'}`);
       setPending(NOTHING_PENDING);
       setVersion((current) => current + 1);
@@ -281,6 +306,8 @@ export function TableTab({ tab, connection, visible }: { tab: Extract<Tab, { kin
           </>
         )}
       </div>
+
+      {(loading || saving) && <LoadingBar compact />}
 
       {view === 'structure' ? (
         <StructureView

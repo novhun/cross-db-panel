@@ -33,9 +33,13 @@ npm start        # http://localhost:4000
 - Runs SQL, MongoDB shell statements and Redis commands with autocomplete, a row limit, a time limit and a Cancel button. Ctrl+Enter or ⌘Enter runs the selection, or everything.
 - Exports the loaded rows as CSV or JSON, backs up or restores full databases (`.sql`, `.json`, `.zip`, `.gz`), and converts or live-transfers databases between any supported engines.
 
-## Security
+## Security & Hosting Modes
 
-- **There is no login.** The API listens on `127.0.0.1` only, and refuses other websites and unknown host names. Do not expose it to a network without your own authentication in front.
+- **Local mode (`AUTH_MODE=none`, default):** No login. The API listens on `127.0.0.1` only and refuses unknown hosts/origins.
+- **Password mode (`AUTH_MODE=password`):** Enables a built-in sign-in screen backed by `ADMIN_USER` and `ADMIN_PASSWORD` with `HttpOnly` sessions.
+- **Multi-tenant SSO / Embed mode (`AUTH_MODE=sso`):** Designed for cloud & SaaS dashboards. Accepts one-time AES-256-GCM encrypted launch tokens at `POST /api/sso/launch` using `SSO_SECRET`, opens an isolated in-memory session locked to a single database (never touching `backend/data`), and automatically disables SQLite and shared saved connections.
+- **Wildcard hosts:** `ALLOWED_HOSTS` supports wildcard domains (e.g. `*.crossdata.example.com`) so each database session can run on its own isolated subdomain.
+- **Docker:** Run `docker compose up -d` using the included `Dockerfile` and `docker-compose.yml` (includes a `/api/health` healthcheck).
 - The encryption key is created at `backend/data/secret.key`, next to the data it protects. Anyone who can read that folder can decrypt the passwords. To keep the key elsewhere, set `ENCRYPTION_KEY`. If the key is lost, saved passwords must be entered again.
 - A read-only connection guards against accidents. In PostgreSQL and MySQL a query can switch it off, so use a read-only database user when it matters.
 

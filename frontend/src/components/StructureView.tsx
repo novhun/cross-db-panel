@@ -47,7 +47,7 @@ export function StructureView({
   const [structure, setStructure] = useState<ObjectStructure | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [columnModal, setColumnModal] = useState<{ open: true; existing: ColumnInfo | null } | null>(null);
-  const { confirm, toast } = useApp.getState();
+  const { confirm, toast, withLoading } = useApp.getState();
 
   useEffect(() => {
     let current = true;
@@ -80,11 +80,15 @@ export function StructureView({
     const ok = await confirm({
       title: `Drop ${fieldLabel} “${column.name}”?`,
       message: `This permanently removes ${fieldLabel} “${column.name}” from ${objectRef.name}. This cannot be undone.`,
-      confirmLabel: `Drop ${fieldLabel}`,
+      confirmLabel: `Yes, drop ${fieldLabel}`,
+      cancelLabel: 'No',
+      tone: 'danger',
     });
     if (!ok) return;
     try {
-      await api.alterColumn(connection.id, objectRef, { kind: 'drop', name: column.name });
+      await withLoading(`Dropping ${fieldLabel} ${column.name}…`, () =>
+        api.alterColumn(connection.id, objectRef, { kind: 'drop', name: column.name }),
+      );
       toast(`Dropped ${fieldLabel} “${column.name}”`);
       notifyChanged();
     } catch (reason) {

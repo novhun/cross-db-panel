@@ -95,3 +95,31 @@
   height: 27px;
   line-height: 26px;
 }
+
+@keyframes crossdata-loading-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  50% {
+    transform: translateX(65%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+.loading-bar-track {
+  position: relative;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+.loading-bar-fill {
+  position: absolute;
+  inset-block: 0;
+  left: 0;
+  width: 42%;
+  border-radius: 9999px;
+  background: linear-gradient(90deg, transparent 0%, var(--accent) 35%, #22ecff 65%, transparent 100%);
+  animation: crossdata-loading-slide 1.25s ease-in-out infinite;
+}

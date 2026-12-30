@@ -4,7 +4,7 @@ import { api } from '../lib/api';
 import { DB_TYPES, ENGINES } from '../lib/engines';
 import type { BackupFormat, Connection, DbType, TransferResult } from '../lib/types';
 import { databaseKey, errorMessage, useApp } from '../store/app.store';
-import { Button, EngineBadge, ErrorText, Modal, Select, Spinner } from './ui';
+import { Button, EngineBadge, ErrorText, LoadingBar, Modal, Select, Spinner } from './ui';
 
 interface Target {
   connection: Connection;
@@ -26,7 +26,7 @@ export function TransferDialog({ target }: { target: Target }) {
   const databasesMap = useApp((state) => state.databases);
   const sourceKey = databaseKey(source.id, sourceDb);
   const loadedObjects = useApp((state) => state.objects[sourceKey]);
-  const { set, connect, loadObjects, confirm, toast } = useApp.getState();
+  const { set, connect, loadObjects, confirm, toast, withLoading } = useApp.getState();
 
   const writableTargets = connections.filter((c) => !c.readOnly);
   const defaultTargetConn = writableTargets.find((c) => c.id !== source.id) ?? writableTargets[0] ?? null;
@@ -122,7 +122,9 @@ export function TransferDialog({ target }: { target: Target }) {
     const ok = await confirm({
       title: `Transfer ${sourceDbLabel} → ${targetConn.name} (${targetLabel})?`,
       message: `CrossData will convert from ${ENGINES[source.type].label} to ${ENGINES[targetConn.type].label} and write into ${targetConn.name} / ${targetLabel}.${dropExisting ? ' Existing target objects with matching names will be dropped.' : ''}`,
-      confirmLabel: 'Start transfer',
+      confirmLabel: 'Yes, start transfer',
+      cancelLabel: 'No',
+      tone: dropExisting ? 'danger' : 'primary',
     });
     if (!ok) return;
 
@@ -130,17 +132,19 @@ export function TransferDialog({ target }: { target: Target }) {
     setError(null);
     setResult(null);
     try {
-      const summary = await api.transferLive({
-        sourceConnectionId: source.id,
-        sourceDatabase: sourceDb,
-        targetConnectionId: targetConn.id,
-        targetDatabase: targetDb,
-        includeSchema,
-        includeData,
-        dropExisting,
-        continueOnError,
-        ...(selectSpecific && { objects: [...selectedObjects] }),
-      });
+      const summary = await withLoading(`Transferring ${sourceDbLabel} → ${targetConn.name}…`, () =>
+        api.transferLive({
+          sourceConnectionId: source.id,
+          sourceDatabase: sourceDb,
+          targetConnectionId: targetConn.id,
+          targetDatabase: targetDb,
+          includeSchema,
+          includeData,
+          dropExisting,
+          continueOnError,
+          ...(selectSpecific && { objects: [...selectedObjects] }),
+        }),
+      );
       setResult(summary);
       const targetKey = databaseKey(targetConn.id, targetDb);
       useApp.setState((state) => ({
@@ -167,15 +171,17 @@ export function TransferDialog({ target }: { target: Target }) {
     setBusy(true);
     setError(null);
     try {
-      const downloaded = await api.convertExport(source.id, {
-        database: sourceDb,
-        targetType: targetEngine,
-        format,
-        includeSchema,
-        includeData,
-        dropExisting,
-        ...(selectSpecific && { objects: [...selectedObjects] }),
-      });
+      const downloaded = await withLoading(`Converting ${sourceDbLabel} to ${ENGINES[targetEngine].label}…`, () =>
+        api.convertExport(source.id, {
+          database: sourceDb,
+          targetType: targetEngine,
+          format,
+          includeSchema,
+          includeData,
+          dropExisting,
+          ...(selectSpecific && { objects: [...selectedObjects] }),
+        }),
+      );
       const url = URL.createObjectURL(downloaded.blob);
       const link = document.createElement('a');
       link.href = url;
@@ -423,6 +429,15 @@ export function TransferDialog({ target }: { target: Target }) {
           </div>
         )}
 
+        {busy && (
+          <LoadingBar
+            label={
+              mode === 'transfer'
+                ? `Transferring ${sourceDbLabel} → ${targetConn?.name ?? 'target'}…`
+                : `Converting ${sourceDbLabel} to ${ENGINES[targetEngine].label}…`
+            }
+          />
+        )}
         {error && <ErrorText>{error}</ErrorText>}
       </div>
 

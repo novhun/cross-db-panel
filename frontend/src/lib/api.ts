@@ -7,6 +7,7 @@ import type {
   ConvertRequest,
   CreateObjectInput,
   DbObject,
+  DbType,
   Filter,
   LiveTransferRequest,
   ObjectList,
@@ -29,11 +30,21 @@ export class ApiError extends Error {
   }
 }
 
+export interface AuthStatus {
+  authMode: 'none' | 'password' | 'sso';
+  authenticated: boolean;
+  appName: string;
+  returnUrl: string | null;
+  disabledEngines: DbType[];
+  ssoConnection?: Connection;
+}
+
 async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   let response: Response;
   try {
     response = await fetch(`/api${path}`, {
       method,
+      credentials: 'include',
       signal,
       ...(body !== undefined && { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
     });
@@ -65,6 +76,10 @@ export interface BrowseRequest {
 }
 
 export const api = {
+  authStatus: () => request<AuthStatus>('GET', '/auth/status'),
+  login: (username: string, password: string) => request<{ ok: boolean }>('POST', '/auth/login', { username, password }),
+  logout: () => request<void>('POST', '/auth/logout'),
+
   listConnections: () => request<Connection[]>('GET', '/connections'),
   createConnection: (input: ConnectionInput) => request<Connection>('POST', '/connections', input),
   updateConnection: (id: string, input: ConnectionInput) => request<Connection>('PUT', `/connections/${id}`, input),

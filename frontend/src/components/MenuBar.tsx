@@ -1,10 +1,12 @@
 import {
+  ArrowLeft,
   ArrowLeftRight,
   ChevronDown,
   Database,
   Download,
   FileCode2,
   FolderPlus,
+  LogOut,
   Moon,
   Plus,
   SquareTerminal,
@@ -109,12 +111,15 @@ const EMPTY_CONNECTIONS: Connection[] = [];
 
 export function MenuBar() {
   const theme = useApp((state) => state.theme);
+  const auth = useApp((state) => state.auth);
   const connections = useApp((state) => state.connections) ?? EMPTY_CONNECTIONS;
   const statuses = useApp((state) => state.statuses);
   const databasesMap = useApp((state) => state.databases);
   const tabs = useApp((state) => state.tabs);
   const activeTab = useApp((state) => state.tabs.find((tab) => tab.id === state.activeTabId));
-  const { set, connect, openQuery, dropDatabase, closeOtherTabs, closeAllTables, closeAllTabs, toast } = useApp.getState();
+  const { set, connect, logout, openQuery, dropDatabase, closeOtherTabs, closeAllTables, closeAllTabs, toast } = useApp.getState();
+  const isSso = auth?.authMode === 'sso';
+  const appName = auth?.appName || 'CrossData';
 
   const [selectedConnId, setSelectedConnId] = useState<string>('');
   const [selectedDb, setSelectedDb] = useState<string>('');
@@ -215,19 +220,21 @@ export function MenuBar() {
       <div className="mr-2 flex shrink-0 items-center gap-2 pr-2 border-r border-line">
         <img src="/icon.svg" alt="" className="size-5 shrink-0 rounded-[4px]" />
         <span className="text-[13.5px] font-semibold tracking-tight text-ink">
-          Cross<span className="text-accent">Data</span>
+          {appName === 'CrossData' ? <>Cross<span className="text-accent">Data</span></> : appName}
         </span>
       </div>
 
       {/* Quick actions */}
-      <MenuButton
-        icon={Plus}
-        label="New Connection"
-        onClick={() => {
-          setOpenMenu(null);
-          set({ editing: 'new' });
-        }}
-      />
+      {!isSso && (
+        <MenuButton
+          icon={Plus}
+          label="New Connection"
+          onClick={() => {
+            setOpenMenu(null);
+            set({ editing: 'new' });
+          }}
+        />
+      )}
       <MenuButton
         icon={SquareTerminal}
         label="New Query"
@@ -320,16 +327,18 @@ export function MenuBar() {
           onClick={() => setOpenMenu((m) => (m === 'transfer' ? null : 'transfer'))}
         />
         <Dropdown open={openMenu === 'transfer'}>
-          <MenuItem
-            icon={ArrowLeftRight}
-            label="Live Database Transfer…"
-            hint="DB → DB"
-            onClick={() => {
-              void resolveContext(true).then((ctx) => {
-                if (ctx) set({ transferDialog: { ...ctx, mode: 'transfer' } });
-              });
-            }}
-          />
+          {!isSso && (
+            <MenuItem
+              icon={ArrowLeftRight}
+              label="Live Database Transfer…"
+              hint="DB → DB"
+              onClick={() => {
+                void resolveContext(true).then((ctx) => {
+                  if (ctx) set({ transferDialog: { ...ctx, mode: 'transfer' } });
+                });
+              }}
+            />
+          )}
           <MenuItem
             icon={FileCode2}
             label="Convert & Export File…"
@@ -456,6 +465,18 @@ export function MenuBar() {
         </div>
       )}
 
+      {auth?.returnUrl && (
+        <a
+          href={auth.returnUrl}
+          className="inline-flex h-7 shrink-0 items-center gap-1 rounded px-2 text-[12px] text-soft hover:bg-raised hover:text-ink"
+        >
+          <ArrowLeft size={13} />
+          Console
+        </a>
+      )}
+      {auth && auth.authMode !== 'none' && (
+        <IconButton icon={LogOut} label="Sign out" onClick={() => void logout()} />
+      )}
       <IconButton
         icon={theme === 'dark' ? Sun : Moon}
         label={theme === 'dark' ? 'Use light theme' : 'Use dark theme'}

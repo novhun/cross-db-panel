@@ -3,7 +3,7 @@ import { useEffect, useRef, useState, type DragEvent } from 'react';
 import { api } from '../lib/api';
 import type { BackupFormat, Connection, RestoreResult } from '../lib/types';
 import { databaseKey, errorMessage, useApp } from '../store/app.store';
-import { Button, EngineBadge, ErrorText, Modal, Spinner } from './ui';
+import { Button, EngineBadge, ErrorText, LoadingBar, Modal, Spinner } from './ui';
 
 interface Target {
   connection: Connection;
@@ -27,7 +27,7 @@ export function BackupRestoreDialog({ target }: { target: Target }) {
   const isRedis = connection.type === 'redis';
   const dbLabel = isRedis ? `db${database}` : database;
 
-  const { set, toast, confirm, loadObjects } = useApp.getState();
+  const { set, toast, confirm, loadObjects, withLoading } = useApp.getState();
   const key = databaseKey(connection.id, database);
   const loadedObjects = useApp((state) => state.objects[key]);
 
@@ -86,14 +86,16 @@ export function BackupRestoreDialog({ target }: { target: Target }) {
     setBusy(true);
     setError(null);
     try {
-      const result = await api.backup(connection.id, {
-        database,
-        format,
-        includeSchema: isRedis ? false : includeSchema,
-        includeData,
-        dropExisting: isSql && dropExisting,
-        ...(selectSpecific && { objects: [...selectedObjects] }),
-      });
+      const result = await withLoading(`Backing up ${dbLabel}…`, () =>
+        api.backup(connection.id, {
+          database,
+          format,
+          includeSchema: isRedis ? false : includeSchema,
+          includeData,
+          dropExisting: isSql && dropExisting,
+          ...(selectSpecific && { objects: [...selectedObjects] }),
+        }),
+      );
       const url = URL.createObjectURL(result.blob);
       const link = document.createElement('a');
       link.href = url;
@@ -117,7 +119,9 @@ export function BackupRestoreDialog({ target }: { target: Target }) {
     const ok = await confirm({
       title: `Restore into ${dbLabel}?`,
       message: `This will run “${file.name}” against ${connection.name} (${dbLabel}) and may modify or overwrite existing data.`,
-      confirmLabel: 'Restore database',
+      confirmLabel: 'Yes, restore database',
+      cancelLabel: 'No',
+      tone: 'danger',
     });
     if (!ok) return;
 
@@ -125,12 +129,14 @@ export function BackupRestoreDialog({ target }: { target: Target }) {
     setError(null);
     setRestoreSummary(null);
     try {
-      const summary = await api.restore(connection.id, {
-        database,
-        file,
-        continueOnError,
-        dropExisting: restoreDrop,
-      });
+      const summary = await withLoading(`Restoring ${file.name} into ${dbLabel}…`, () =>
+        api.restore(connection.id, {
+          database,
+          file,
+          continueOnError,
+          dropExisting: restoreDrop,
+        }),
+      );
       setRestoreSummary(summary);
       useApp.setState((state) => ({
         columns: Object.fromEntries(Object.entries(state.columns).filter(([k]) => k !== key)),
@@ -428,6 +434,9 @@ export function BackupRestoreDialog({ target }: { target: Target }) {
           </>
         )}
 
+        {busy && (
+          <LoadingBar label={mode === 'backup' ? `Exporting ${dbLabel}…` : `Restoring ${file?.name ?? 'backup'} into ${dbLabel}…`} />
+        )}
         {error && <ErrorText>{error}</ErrorText>}
       </div>
 

@@ -90,6 +90,22 @@ export const Spinner = ({ label }: { label: string }) => (
   </span>
 );
 
+export function LoadingBar({ label, compact = false }: { label?: string; compact?: boolean }) {
+  return (
+    <div role="progressbar" aria-label={label ?? 'Loading'} className={`flex w-full flex-col ${compact ? '' : 'gap-1.5'}`}>
+      {label && (
+        <div className="flex items-center gap-2 text-[12px] text-soft">
+          <LoaderCircle size={13} className="shrink-0 animate-spin text-accent" />
+          <span className="truncate">{label}</span>
+        </div>
+      )}
+      <div className={`loading-bar-track w-full ${compact ? 'h-[2.5px]' : 'h-1.5 rounded-full'}`}>
+        <div className="loading-bar-fill" />
+      </div>
+    </div>
+  );
+}
+
 export function EmptyState({ title, graphic, children }: { title: string; graphic?: ReactNode; children?: ReactNode }) {
   return (
     <div className="flex h-full flex-col items-center justify-center gap-4 p-8 text-center">

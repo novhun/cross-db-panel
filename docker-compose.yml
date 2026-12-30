@@ -1,0 +1,28 @@
+services:
+  crossdata:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:4000:4000"
+    environment:
+      HOST: 0.0.0.0
+      PORT: 4000
+      TRUST_PROXY: "true"
+      # Options: none | password | sso
+      AUTH_MODE: "${AUTH_MODE:-password}"
+      ADMIN_USER: "${ADMIN_USER:-admin}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-change-me-please}"
+      # Required when AUTH_MODE=sso (shared with your cloud/SaaS dashboard)
+      # SSO_SECRET: "${SSO_SECRET}"
+      # Supports exact hosts and wildcards like *.crossdata.example.com
+      ALLOWED_HOSTS: "${ALLOWED_HOSTS:-localhost,127.0.0.1}"
+      # Disable local SQLite file access when hosting publicly
+      DISABLED_ENGINES: "${DISABLED_ENGINES:-sqlite}"
+      SESSION_IDLE_MS: "${SESSION_IDLE_MS:-1800000}"
+      APP_NAME: "${APP_NAME:-CrossData}"
+      # RETURN_URL: "${RETURN_URL}"
+    volumes:
+      - crossdata_data:/app/backend/data
+
+volumes:
+  crossdata_data:

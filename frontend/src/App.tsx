@@ -1,9 +1,10 @@
 import { Moon, Plus, SquareTerminal, Sun, Table2, X } from 'lucide-react';
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { AuthGate } from './components/AuthGate';
 import { BackupRestoreDialog } from './components/BackupRestoreDialog';
 import { ConnectionDialog } from './components/ConnectionDialog';
 import { MenuBar } from './components/MenuBar';
-import { ConfirmDialog, Toasts } from './components/Overlays';
+import { ConfirmDialog, GlobalLoadingBar, Toasts } from './components/Overlays';
 import { CreateDatabaseDialog, CreateObjectDialog } from './components/SchemaDialogs';
 import { Sidebar } from './components/Sidebar';
 import { TableTab } from './components/TableTab';
@@ -126,11 +127,13 @@ function TabPanels() {
 
 function StatusBar() {
   const theme = useApp((state) => state.theme);
+  const loadingTasks = useApp((state) => state.loadingTasks);
   const activeTab = useApp((state) => state.tabs.find((tab) => tab.id === state.activeTabId));
   const connection = useApp((state) => state.connections?.find((candidate) => candidate.id === activeTab?.connectionId));
   const status = useApp((state) => (connection ? state.statuses[connection.id] : undefined));
   const { set } = useApp.getState();
   const database = activeTab?.kind === 'query' ? activeTab.database : activeTab?.ref.database;
+  const currentTask = loadingTasks[loadingTasks.length - 1];
   return (
     <footer className="flex h-7 shrink-0 items-center gap-3 border-t border-line bg-panel px-3 text-[12px] text-soft">
       {connection ? (
@@ -150,6 +153,7 @@ function StatusBar() {
         </span>
       )}
       <span className="flex-1" />
+      {currentTask && <Spinner label={currentTask.label} />}
       <IconButton icon={theme === 'dark' ? Sun : Moon} label={theme === 'dark' ? 'Use light theme' : 'Use dark theme'} onClick={() => set({ theme: theme === 'dark' ? 'light' : 'dark' })} />
     </footer>
   );
@@ -163,13 +167,17 @@ export function App() {
   const createDbDialog = useApp((state) => state.createDbDialog);
   const createObjectDialog = useApp((state) => state.createObjectDialog);
   const transferDialog = useApp((state) => state.transferDialog);
+  const auth = useApp((state) => state.auth);
   const connections = useApp((state) => state.connections);
+  const loadError = useApp((state) => state.loadError);
   const hasTabs = useApp((state) => state.tabs.length > 0);
   const hasUnsaved = useApp((state) => Object.values(state.dirtyTabs).some(Boolean));
-  const { set, loadConnections } = useApp.getState();
+  const { set, loadAuth } = useApp.getState();
   const startResize = useDrag((dx) => set({ sidebarWidth: Math.min(600, Math.max(180, useApp.getState().sidebarWidth + dx)) }));
 
-  useEffect(() => void loadConnections(), [loadConnections]);
+  useEffect(() => {
+    void loadAuth();
+  }, [loadAuth]);
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
@@ -180,9 +188,31 @@ export function App() {
     return () => window.removeEventListener('beforeunload', warn);
   }, [hasUnsaved]);
 
+  if (!auth && !loadError) {
+    return (
+      <div className="flex h-full items-center justify-center bg-base">
+        <Spinner label="Loading…" />
+      </div>
+    );
+  }
+
+  if (auth && !auth.authenticated) {
+    return (
+      <AuthGate
+        auth={auth}
+        onAuthenticated={async () => {
+          await loadAuth();
+        }}
+      />
+    );
+  }
+
+  const isSso = auth?.authMode === 'sso';
+
   return (
     <div className="flex h-full flex-col">
       <MenuBar />
+      <GlobalLoadingBar />
       <div className="flex min-h-0 flex-1">
         <div style={{ width: sidebarWidth }} className="relative shrink-0 border-r border-line">
           <Sidebar />
@@ -202,7 +232,7 @@ export function App() {
               }
               title={connections.length > 0 ? 'Open a table from the sidebar, or start a query on a connection.' : 'Add a PostgreSQL, MySQL, SQLite, MongoDB or Redis connection to begin.'}
             >
-              {connections.length === 0 && <Button variant="primary" icon={Plus} onClick={() => set({ editing: 'new' })}>New connection</Button>}
+              {connections.length === 0 && !isSso && <Button variant="primary" icon={Plus} onClick={() => set({ editing: 'new' })}>New connection</Button>}
             </EmptyState>
           )}
         </main>

@@ -3,7 +3,7 @@ import { api } from '../lib/api';
 import { DB_TYPES, ENGINES } from '../lib/engines';
 import type { Connection, ConnectionInput, DbType } from '../lib/types';
 import { errorMessage, useApp } from '../store/app.store';
-import { Button, EngineBadge, ErrorText, Input, Modal } from './ui';
+import { Button, EngineBadge, ErrorText, Input, LoadingBar, Modal } from './ui';
 
 const emptyForm = (type: DbType): ConnectionInput => ({
   name: '',
@@ -67,7 +67,9 @@ function Check({ label, checked, onChange, disabled }: { label: string; checked:
 
 export function ConnectionDialog({ connection }: { connection: Connection | null }) {
   const { set, loadConnections, forget, connect, toggle, toast } = useApp.getState();
-  const [form, setForm] = useState<ConnectionInput>(() => (connection ? formFrom(connection) : emptyForm('postgres')));
+  const disabledEngines = useApp((state) => state.auth?.disabledEngines ?? []);
+  const allowedTypes = DB_TYPES.filter((type) => !disabledEngines.includes(type));
+  const [form, setForm] = useState<ConnectionInput>(() => (connection ? formFrom(connection) : emptyForm(allowedTypes[0] ?? 'postgres')));
   const [useUri, setUseUri] = useState(connection?.hasUri ?? false);
   const [busy, setBusy] = useState<'test' | 'save' | null>(null);
   const [outcome, setOutcome] = useState<{ ok: boolean; message: string } | null>(null);
@@ -142,7 +144,7 @@ export function ConnectionDialog({ connection }: { connection: Connection | null
         <div className="flex flex-col gap-4 p-4">
           {!connection && (
             <div role="radiogroup" aria-label="Database type" className="grid grid-cols-5 gap-2">
-              {DB_TYPES.map((type) => (
+              {allowedTypes.map((type) => (
                 <button
                   key={type}
                   type="button"
@@ -262,6 +264,7 @@ export function ConnectionDialog({ connection }: { connection: Connection | null
             <Check label="Read-only" checked={form.readOnly} onChange={(readOnly) => change({ readOnly })} />
           </div>
 
+          {busy && <LoadingBar label={busy === 'test' ? 'Testing connection…' : 'Saving and connecting…'} />}
           {outcome && (outcome.ok ? <p role="status" className="text-good">{outcome.message}</p> : <ErrorText>{outcome.message}</ErrorText>)}
         </div>
         <div className="flex gap-2 border-t border-line px-4 py-3">

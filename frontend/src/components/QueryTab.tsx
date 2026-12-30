@@ -8,7 +8,14 @@ import { monaco, registerSchema } from '../lib/monaco';
 import type { Connection, QueryResponse } from '../lib/types';
 import { databaseKey, errorMessage, useApp, type Tab } from '../store/app.store';
 import { ResultPanel } from './ResultPanel';
-import { Button, EmptyState, Select, Spinner, useDrag } from './ui';
+import { Button, EmptyState, LoadingBar, Select, Spinner, useDrag } from './ui';
+
+function isDestructiveQuery(text: string): boolean {
+  const cleaned = text.replace(/--[^\n]*|\/\*[\s\S]*?\*\//g, ' ');
+  return /\b(drop\s+(?:database|schema|table|view|index|trigger)|truncate\s+table|flushdb|flushall)\b/i.test(cleaned) ||
+    /\.(dropDatabase|drop)\s*\(/i.test(cleaned) ||
+    (/\bdelete\s+from\b/i.test(cleaned) && !/\bwhere\b/i.test(cleaned));
+}
 
 const DIALECTS = { mysql, postgresql, sqlite };
 const ROW_LIMITS = [100, 1000, 5000, 10_000];
@@ -21,7 +28,7 @@ export default function QueryTab({ tab, connection }: { tab: Extract<Tab, { kind
   const timeoutMs = useApp((state) => state.timeoutMs);
   const databases = useApp((state) => state.databases[connection.id]);
   const status = useApp((state) => state.statuses[connection.id]);
-  const { set, updateQueryTab, connect, loadColumns, loadObjects, toast } = useApp.getState();
+  const { set, updateQueryTab, connect, loadColumns, loadObjects, toast, confirm, withLoading } = useApp.getState();
   const engine = ENGINES[connection.type];
   // PostgreSQL connects to a "postgres" database by default. Elsewhere the first one is a fair guess.
   const database = tab.database || (connection.type === 'postgres' && databases?.includes('postgres') ? 'postgres' : '') || databases?.[0] || '';
@@ -55,11 +62,23 @@ export default function QueryTab({ tab, connection }: { tab: Extract<Tab, { kind
     const selected = selection && !selection.isEmpty() ? editor.getModel()?.getValueInRange(selection) : '';
     const text = selected?.trim() ? selected : editor.getValue();
     if (!text.trim()) return;
+    if (isDestructiveQuery(text)) {
+      const ok = await confirm({
+        title: 'Run destructive query?',
+        message: `This query contains a DROP, TRUNCATE, FLUSH, or unfiltered DELETE statement on ${connection.name}${database ? ` (${database})` : ''}. Do you want to run it?`,
+        confirmLabel: 'Yes, run query',
+        cancelLabel: 'No',
+        tone: 'danger',
+      });
+      if (!ok) return;
+    }
     const queryId = crypto.randomUUID();
     setRunningId(queryId);
     setCancelling(false);
     try {
-      const data = await api.query(connection.id, { queryId, database, text, maxRows, timeoutMs });
+      const data = await withLoading(`Running query on ${connection.name}…`, () =>
+        api.query(connection.id, { queryId, database, text, maxRows, timeoutMs }),
+      );
       setResponse({ id: queryId, data });
       // The script may have changed the schema, so refresh what the sidebar shows.
       if (/\b(create|drop|alter|rename|insert|del|set|flushdb)/i.test(text)) {
@@ -138,6 +157,7 @@ export default function QueryTab({ tab, connection }: { tab: Extract<Tab, { kind
           {TIMEOUTS.map((seconds) => <option key={seconds} value={seconds * 1000}>{seconds < 60 ? `${seconds} s` : `${seconds / 60} min`}</option>)}
         </Select>
       </div>
+      {runningId && <LoadingBar compact />}
 
       <div style={{ height: editorHeight }} className="shrink-0">
         <Editor

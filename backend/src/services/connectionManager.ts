@@ -12,7 +12,8 @@ import type {
   RestoreResult,
   RowChange,
 } from '../adapters/base.adapter.js';
-import type { LocalStore } from '../db/localStore.js';
+import type { LocalStore, PublicConnection } from '../db/localStore.js';
+import { toPublicConnection } from './authService.js';
 import { AppError, toDatabaseError } from '../utils/errors.js';
 
 const IDLE_MS = 15 * 60_000;
@@ -22,20 +23,33 @@ export class ConnectionManager {
   private readonly open = new Map<string, { adapter: IDatabaseAdapter; lastUsed: number; active: number }>();
   private readonly sweep: NodeJS.Timeout;
 
-  constructor(private readonly store: LocalStore) {
+  constructor(
+    private readonly store: LocalStore,
+    private readonly ephemeralLookup?: (id: string) => ConnectionConfig | undefined,
+    idleMs = IDLE_MS,
+  ) {
     this.sweep = setInterval(() => {
       for (const [id, entry] of this.open) {
-        if (entry.active === 0 && Date.now() - entry.lastUsed > IDLE_MS) void this.disconnect(id);
+        if (entry.active === 0 && Date.now() - entry.lastUsed > idleMs) void this.disconnect(id);
       }
     }, 60_000);
     this.sweep.unref();
   }
 
-  /** Runs work against a saved connection. Driver errors become client errors. */
+  private resolveWithSecrets(id: string): ConnectionConfig {
+    return this.ephemeralLookup?.(id) ?? this.store.getWithSecrets(id);
+  }
+
+  private resolvePublic(id: string): PublicConnection {
+    const ephemeral = this.ephemeralLookup?.(id);
+    return ephemeral ? toPublicConnection(ephemeral) : this.store.getPublic(id);
+  }
+
+  /** Runs work against a saved or ephemeral SSO connection. Driver errors become client errors. */
   async use<T>(id: string, work: (adapter: IDatabaseAdapter) => Promise<T>): Promise<T> {
     let entry = this.open.get(id);
     if (!entry) {
-      entry = { adapter: createAdapter(this.store.getWithSecrets(id)), lastUsed: Date.now(), active: 0 };
+      entry = { adapter: createAdapter(this.resolveWithSecrets(id)), lastUsed: Date.now(), active: 0 };
       this.open.set(id, entry);
     }
     entry.active++;
@@ -50,7 +64,7 @@ export class ConnectionManager {
   }
 
   private ensureWritable(id: string): void {
-    if (this.store.getPublic(id).readOnly) throw new AppError(403, 'READ_ONLY', 'This connection is read-only');
+    if (this.resolvePublic(id).readOnly) throw new AppError(403, 'READ_ONLY', 'This connection is read-only');
   }
 
   async mutate(id: string, ref: ObjectRef, changes: RowChange[]): Promise<number> {
@@ -93,7 +107,7 @@ export class ConnectionManager {
   }
 
   getPublicConnection(id: string) {
-    return this.store.getPublic(id);
+    return this.resolvePublic(id);
   }
 
   /** Tries a profile that is not saved, and always closes it. */

@@ -3,7 +3,7 @@ import { useState, type FormEvent } from 'react';
 import { api } from '../lib/api';
 import type { ColumnDraft, ColumnInfo, Connection, DbType, ObjectRef } from '../lib/types';
 import { databaseKey, errorMessage, useApp } from '../store/app.store';
-import { Button, EngineBadge, ErrorText, IconButton, Input, Modal, Select } from './ui';
+import { Button, EngineBadge, ErrorText, IconButton, Input, LoadingBar, Modal, Select } from './ui';
 
 const TYPE_PRESETS: Record<'postgres' | 'mysql' | 'sqlite', string[]> = {
   postgres: [
@@ -84,7 +84,7 @@ function previewSql(type: 'postgres' | 'mysql' | 'sqlite', tableName: string, sc
 }
 
 export function CreateDatabaseDialog({ connection }: { connection: Connection }) {
-  const { set, refreshDatabases, toast } = useApp.getState();
+  const { set, refreshDatabases, toast, confirm, withLoading } = useApp.getState();
   const [name, setName] = useState('');
   const [initialCollection, setInitialCollection] = useState('items');
   const [busy, setBusy] = useState(false);
@@ -93,13 +93,24 @@ export function CreateDatabaseDialog({ connection }: { connection: Connection })
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (!name.trim()) return;
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const ok = await confirm({
+      title: `Create database “${trimmed}”?`,
+      message: `This will create a new database named “${trimmed}” on ${connection.name}.`,
+      confirmLabel: 'Yes, create database',
+      cancelLabel: 'No',
+      tone: 'primary',
+    });
+    if (!ok) return;
     setBusy(true);
     setError(null);
     try {
-      await api.createDatabase(connection.id, name.trim(), connection.type === 'mongodb' ? initialCollection.trim() : undefined);
-      await refreshDatabases(connection.id);
-      toast(`Created database “${name.trim()}”`);
+      await withLoading(`Creating database ${trimmed}…`, async () => {
+        await api.createDatabase(connection.id, trimmed, connection.type === 'mongodb' ? initialCollection.trim() : undefined);
+        await refreshDatabases(connection.id);
+      });
+      toast(`Created database “${trimmed}”`);
       set({ createDbDialog: null });
     } catch (reason) {
       setError(errorMessage(reason));
@@ -132,6 +143,7 @@ export function CreateDatabaseDialog({ connection }: { connection: Connection })
               <span className="text-[12px] text-faint">MongoDB creates a database once it contains its first collection.</span>
             </label>
           )}
+          {busy && <LoadingBar label={`Creating database “${name.trim()}”…`} />}
           {error && <ErrorText>{error}</ErrorText>}
         </div>
         <div className="flex justify-end gap-2 border-t border-line px-4 py-3">
@@ -149,7 +161,7 @@ export function CreateObjectDialog({ target }: { target: { connection: Connectio
   const isMongo = connection.type === 'mongodb';
   const isRedis = connection.type === 'redis';
 
-  const { set, loadObjects, openTable, toggle, toast } = useApp.getState();
+  const { set, loadObjects, openTable, toggle, toast, confirm, withLoading } = useApp.getState();
   const [name, setName] = useState('');
   const [schema, setSchema] = useState(connection.type === 'postgres' ? 'public' : '');
   const [columns, setColumns] = useState<ColumnDraft[]>(() => (isSql ? defaultColumns(connection.type) : []));
@@ -171,6 +183,14 @@ export function CreateObjectDialog({ target }: { target: { connection: Connectio
     event.preventDefault();
     const trimmed = name.trim();
     if (!trimmed) return;
+    const ok = await confirm({
+      title: `Create ${noun} “${trimmed}”?`,
+      message: `This will create ${noun} “${trimmed}” in ${isRedis ? `db${database}` : database} on ${connection.name}.`,
+      confirmLabel: `Yes, create ${noun}`,
+      cancelLabel: 'No',
+      tone: 'primary',
+    });
+    if (!ok) return;
     setBusy(true);
     setError(null);
     try {
@@ -183,19 +203,21 @@ export function CreateObjectDialog({ target }: { target: { connection: Connectio
               .filter(Boolean)
               .map((f): ColumnDraft => ({ name: f, type: 'string', nullable: true, unique: true }))
           : undefined;
-      await api.createObject(connection.id, {
-        database,
-        ...(connection.type === 'postgres' && schema.trim() && { schema: schema.trim() }),
-        name: trimmed,
-        ...(cols && { columns: cols }),
-        ...(isRedis && { redisType, redisValue }),
+      await withLoading(`Creating ${noun} ${trimmed}…`, async () => {
+        await api.createObject(connection.id, {
+          database,
+          ...(connection.type === 'postgres' && schema.trim() && { schema: schema.trim() }),
+          name: trimmed,
+          ...(cols && { columns: cols }),
+          ...(isRedis && { redisType, redisValue }),
+        });
+        const dbKey = databaseKey(connection.id, database);
+        toggle(dbKey, true);
+        useApp.setState((state) => ({
+          columns: Object.fromEntries(Object.entries(state.columns).filter(([k]) => k !== dbKey)),
+        }));
+        await loadObjects(connection.id, database);
       });
-      const dbKey = databaseKey(connection.id, database);
-      toggle(dbKey, true);
-      useApp.setState((state) => ({
-        columns: Object.fromEntries(Object.entries(state.columns).filter(([k]) => k !== dbKey)),
-      }));
-      await loadObjects(connection.id, database);
       openTable(
         connection.id,
         { database, name: trimmed, ...(connection.type === 'postgres' && schema.trim() && { schema: schema.trim() }) },
@@ -392,6 +414,7 @@ export function CreateObjectDialog({ target }: { target: { connection: Connectio
             </>
           )}
 
+          {busy && <LoadingBar label={`Creating ${noun} “${name.trim()}”…`} />}
           {error && <ErrorText>{error}</ErrorText>}
         </div>
         <div className="flex justify-end gap-2 border-t border-line px-4 py-3">
@@ -425,35 +448,45 @@ export function ColumnDialog({
   const [defaultValue, setDefaultValue] = useState(existing?.defaultValue ?? '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const { toast } = useApp.getState();
+  const { toast, confirm, withLoading } = useApp.getState();
   const fieldLabel = connection.type === 'mongodb' || connection.type === 'redis' ? 'field' : 'column';
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (!name.trim()) return;
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const ok = await confirm({
+      title: existing ? `Update ${fieldLabel} “${existing.name}”?` : `Add ${fieldLabel} “${trimmed}”?`,
+      message: existing
+        ? `This will modify ${fieldLabel} “${existing.name}” on ${objectRef.name}.`
+        : `This will add a new ${fieldLabel} “${trimmed}” to ${objectRef.name}.`,
+      confirmLabel: existing ? 'Yes, save changes' : `Yes, add ${fieldLabel}`,
+      cancelLabel: 'No',
+      tone: 'primary',
+    });
+    if (!ok) return;
     setBusy(true);
     setError(null);
     try {
       const column: ColumnDraft = {
-        name: name.trim(),
+        name: trimmed,
         type: type.trim() || 'TEXT',
         nullable,
         unique,
         defaultValue: defaultValue.trim(),
       };
-      if (!existing) {
-        await api.alterColumn(connection.id, objectRef, { kind: 'add', column });
-        toast(`Added ${fieldLabel} “${column.name}”`);
-      } else if (
-        connection.type === 'sqlite' &&
-        column.name !== existing.name
-      ) {
-        await api.alterColumn(connection.id, objectRef, { kind: 'rename', from: existing.name, to: column.name });
-        toast(`Renamed ${fieldLabel} to “${column.name}”`);
-      } else {
-        await api.alterColumn(connection.id, objectRef, { kind: 'modify', name: existing.name, column });
-        toast(`Updated ${fieldLabel} “${column.name}”`);
-      }
+      await withLoading(existing ? `Updating ${fieldLabel} ${existing.name}…` : `Adding ${fieldLabel} ${column.name}…`, async () => {
+        if (!existing) {
+          await api.alterColumn(connection.id, objectRef, { kind: 'add', column });
+          toast(`Added ${fieldLabel} “${column.name}”`);
+        } else if (connection.type === 'sqlite' && column.name !== existing.name) {
+          await api.alterColumn(connection.id, objectRef, { kind: 'rename', from: existing.name, to: column.name });
+          toast(`Renamed ${fieldLabel} to “${column.name}”`);
+        } else {
+          await api.alterColumn(connection.id, objectRef, { kind: 'modify', name: existing.name, column });
+          toast(`Updated ${fieldLabel} “${column.name}”`);
+        }
+      });
       onSaved();
       onClose();
     } catch (reason) {
@@ -521,6 +554,7 @@ export function ColumnDialog({
               className="font-mono"
             />
           </label>
+          {busy && <LoadingBar label={existing ? `Updating ${fieldLabel}…` : `Adding ${fieldLabel}…`} />}
           {error && <ErrorText>{error}</ErrorText>}
         </div>
         <div className="flex justify-end gap-2 border-t border-line px-4 py-3">

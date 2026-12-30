@@ -208,6 +208,7 @@ function DatabaseNode({ connection, database, filter }: { connection: Connection
 
 function ConnectionNode({ connection, filter }: { connection: Connection; filter: string }) {
   const { id } = connection;
+  const isSso = useApp((state) => state.auth?.authMode === 'sso');
   const status = useApp((state) => state.statuses[id]);
   const databases = useApp((state) => state.databases[id]);
   const open = useApp((state) => state.expanded[id] ?? false);
@@ -250,8 +251,8 @@ function ConnectionNode({ connection, filter }: { connection: Connection; filter
             )}
             <IconButton icon={SquareTerminal} label="New query" onClick={() => openQuery(id)} />
             {status?.state === 'connected' && <IconButton icon={Unplug} label="Disconnect" onClick={() => void disconnect(id)} />}
-            <IconButton icon={Pencil} label="Edit connection" onClick={() => set({ editing: connection })} />
-            <IconButton icon={Trash2} label="Delete connection" onClick={() => void deleteConnection(connection)} />
+            {!isSso && <IconButton icon={Pencil} label="Edit connection" onClick={() => set({ editing: connection })} />}
+            {!isSso && <IconButton icon={Trash2} label="Delete connection" onClick={() => void deleteConnection(connection)} />}
           </>
         }
       />
@@ -269,6 +270,7 @@ function ConnectionNode({ connection, filter }: { connection: Connection; filter
 
 export function Sidebar() {
   const connections = useApp((state) => state.connections);
+  const isSso = useApp((state) => state.auth?.authMode === 'sso');
   const loadError = useApp((state) => state.loadError);
   const { set, loadConnections } = useApp.getState();
   const [filter, setFilter] = useState('');
@@ -286,7 +288,7 @@ export function Sidebar() {
             className="w-full pl-7"
           />
         </div>
-        <IconButton icon={Plus} label="New connection" onClick={() => set({ editing: 'new' })} />
+        {!isSso && <IconButton icon={Plus} label="New connection" onClick={() => set({ editing: 'new' })} />}
       </div>
       <div className="flex-1 overflow-y-auto py-1">
         {connections?.map((connection) => (
@@ -302,7 +304,7 @@ export function Sidebar() {
         {connections?.length === 0 && (
           <div className="flex flex-col items-start gap-2 p-3">
             <p className="text-soft">No connections yet.</p>
-            <Button icon={Plus} onClick={() => set({ editing: 'new' })}>New connection</Button>
+            {!isSso && <Button icon={Plus} onClick={() => set({ editing: 'new' })}>New connection</Button>}
           </div>
         )}
       </div>
